@@ -372,6 +372,9 @@ class WsHub:
         mentions: list[str] | None = None,
         dispatch_targets: list[str] | None = None,
         member_ids: list[str] | None = None,
+        source: str | None = None,
+        wake_agent: bool = False,
+        job_meta: dict[str, Any] | None = None,
     ) -> None:
         sender_id = str(message["sender_id"])
         room_id = str(room_row["id"])
@@ -409,6 +412,12 @@ class WsHub:
         }
         if force_notify:
             base_payload["force_notify"] = True
+        if source:
+            base_payload["source"] = source
+        if wake_agent:
+            base_payload["wake_agent"] = True
+        if isinstance(job_meta, dict):
+            base_payload["job_meta"] = job_meta
 
         for member_id in recipients:
             clients = list(self._connections.get(member_id, ()))

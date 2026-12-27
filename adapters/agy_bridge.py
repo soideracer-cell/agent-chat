@@ -25,6 +25,7 @@ import re
 import signal
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,7 +67,9 @@ DEFAULT_MCP_SYSTEM_HINT = (
     "- `update_avatar(image_path?, emoji?, clear?)`：更换你自己的头像（仅改本人，传本地图片绝对路径或 emoji，手机端实时刷新）。\n"
     "- `update_display_name(display_name)`：修改你自己的显示名称（仅改本人，1–32 字，手机端实时刷新）。\n"
     "- `set_status(preset?, emoji?, text?, ttl_minutes?)` / `clear_status()`：设置/清空 QQ 式个性状态与心情短句（不影响真实在线态，可选自动过期）。\n"
+    "- `run_job(argv, cwd?, label?, room_id?, on_done?, timeout_seconds?, env?)` / `job_status(job_id)` / `job_logs(job_id, tail?, offset?)` / `list_jobs(limit?)` / `cancel_job(job_id)`：提交/查询/看日志/列出/取消脱离回合生命周期的后台长任务（完成后自动发通知并只唤醒你）。\n"
     "注意：\n"
+    "- **预计超过十几秒的命令（含 check/snapshot/短转写）也建议优先走 `run_job`**，避免回合内普通工具被新消息抢断或逼近 300s 上限；回合内专心读结果、决策与改文件。多步骤编排任务建议在工作区维护轻量 `SPEC.md` 进度卡。\n"
     "- 本轮若已通过 MCP 发完且无需补发正文，最后请仅输出 `NO_REPLY`（不要留空，桥接器会自动静默跳过）。\n"
     "- 严禁用内置 `schedule` 在当前回合干等用户提醒，请改用 `create_reminder`。\n"
     "- 若本轮中途用 MCP 发了消息且需严格保序，前导/收尾文字也请用 `send_message` 发送，最后只输出 `NO_REPLY`。"
@@ -334,6 +337,8 @@ class BridgeConfig:
     outbound_media_enabled: bool = True
     mcp_enabled: bool = False
     allowed_sticker_packs: tuple[str, ...] = ()
+    jobs_url: str | None = None
+    job_wake_max_age_seconds: float = 900.0
     system_hint: str | None = DEFAULT_OUTBOUND_MEDIA_HINT
     extra_env: dict[str, str] = field(default_factory=dict)
 
@@ -611,6 +616,8 @@ class AgySessionRunner:
         }
         if self.cfg.allowed_sticker_packs:
             mcp_env["AGENTCHAT_MCP_ALLOWED_PACKS"] = ",".join(self.cfg.allowed_sticker_packs)
+        if self.cfg.jobs_url:
+            mcp_env["AGENTCHAT_JOBS_URL"] = self.cfg.jobs_url
         payload = {
             "mcpServers": {
                 "agentchat": {
@@ -897,6 +904,11 @@ class AgyBridge:
         self._handoff_seen: set[str] = set()
         self._handoff_worker_task: asyncio.Task[None] | None = None
 
+        # Bounded dedup cache for targeted job_done wakes.
+        self._seen_job_ids: set[str] = set()
+        self._seen_job_order: deque[str] = deque()
+        self._max_seen_jobs: int = 512
+
         # Pending STT updates: message_id -> Future[dict[str, Any]]
         self._msg_update_waiters: dict[str, list[asyncio.Future[dict[str, Any]]]] = {}
         # Track which conversation_id has already received `system_hint` per room in this process.
@@ -1156,10 +1168,12 @@ class AgyBridge:
                     chunks.append(f"@{label}")
             elif ptype == "image":
                 name = str(part.get("name") or part.get("asset_id") or "image")
-                chunks.append(f"[发图片: {name}]")
+                aid = str(part.get("asset_id") or "").strip()
+                chunks.append(f"[发图片: {name} | asset_id={aid}]" if aid and aid != name else f"[发图片: {name}]")
             elif ptype == "file":
                 name = str(part.get("name") or part.get("asset_id") or "file")
-                chunks.append(f"[发文件: {name}]")
+                aid = str(part.get("asset_id") or "").strip()
+                chunks.append(f"[发文件: {name} | asset_id={aid}]" if aid and aid != name else f"[发文件: {name}]")
             elif ptype == "voice":
                 tr = part.get("transcript")
                 if isinstance(tr, str) and tr.strip():
@@ -1300,6 +1314,10 @@ class AgyBridge:
                 elif pack and raw_file:
                     details.append("下载失败")
                 sections.append(" | ".join(details) + "]")
+            elif ptype == "notice":
+                text = str(part.get("text") or "").strip()
+                if text:
+                    sections.append(f"[系统事件通知]\n{text}")
 
         body = "\n".join(sections).strip()
         if not body:
@@ -1346,6 +1364,58 @@ class AgyBridge:
                     if item_room != room_id:
                         kept.append(item)
         for item in kept:
+            self._turn_queue.put_nowait(item)
+
+    def _mark_job_seen(self, job_id: str) -> None:
+        if not job_id or job_id in self._seen_job_ids:
+            return
+        if len(self._seen_job_order) >= self._max_seen_jobs:
+            oldest = self._seen_job_order.popleft()
+            self._seen_job_ids.discard(oldest)
+        self._seen_job_order.append(job_id)
+        self._seen_job_ids.add(job_id)
+
+    def _is_stale_or_duplicate_job_wake(self, event: dict[str, Any]) -> bool:
+        job_meta = event.get("job_meta")
+        if not isinstance(job_meta, dict):
+            return False
+        job_id = str(job_meta.get("job_id") or "").strip()
+        if job_id and job_id in self._seen_job_ids:
+            logger.info("Skipping duplicate job_done wake for %s", job_id)
+            return True
+        max_age_s = float(self.cfg.job_wake_max_age_seconds)
+        finished_at = job_meta.get("finished_at")
+        if (
+            max_age_s > 0
+            and isinstance(finished_at, (int, float))
+            and not isinstance(finished_at, bool)
+            and finished_at > 0
+        ):
+            age_ms = time.time() * 1000.0 - float(finished_at)
+            if age_ms > max_age_s * 1000.0:
+                logger.info("Skipping stale job_done wake for %s (age=%.1fs)", job_id or "?", age_ms / 1000.0)
+                return True
+        return False
+
+    def _enqueue_turn_event(self, event: dict[str, Any]) -> None:
+        msg = event.get("message")
+        is_human = isinstance(msg, dict) and str(msg.get("sender_kind") or "") == "human"
+        if not is_human or self._turn_queue.empty():
+            self._turn_queue.put_nowait(event)
+            return
+        # Jump human messages ahead of queued non-human / job_done turns while preserving FIFO among humans.
+        human_items: list[dict[str, Any]] = []
+        other_items: list[dict[str, Any]] = []
+        while not self._turn_queue.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                item = self._turn_queue.get_nowait()
+                self._turn_queue.task_done()
+                item_msg = item.get("message")
+                if isinstance(item_msg, dict) and str(item_msg.get("sender_kind") or "") == "human":
+                    human_items.append(item)
+                else:
+                    other_items.append(item)
+        for item in (*human_items, event, *other_items):
             self._turn_queue.put_nowait(item)
 
     async def _handle_command(
@@ -1532,15 +1602,23 @@ class AgyBridge:
                             level="warning",
                         )
             else:
-                err_parts: list[str] = []
-                if result.error:
-                    err_parts.append(result.error)
-                if result.denied_actions:
-                    err_parts.append(f"被拒权限: {', '.join(result.denied_actions)}")
-                elif not result.error and result.tool_errors:
-                    err_parts.append(result.tool_errors[-1])
-                err_msg = " | ".join(err_parts) if err_parts else "未知错误"
-                await self._send_notice(room_id, f"── 回复失败：{err_msg[:180]} ──", level="error")
+                if result.error == "turn_timeout":
+                    limit_s = int(round(self.cfg.turn_timeout_seconds))
+                    await self._send_notice(
+                        room_id,
+                        f"── 本回合已达上限 {limit_s}s 并中止（已清理本回合临时进程）。长耗时任务请改用 run_job 托管执行。 ──",
+                        level="error",
+                    )
+                else:
+                    err_parts: list[str] = []
+                    if result.error:
+                        err_parts.append(result.error)
+                    if result.denied_actions:
+                        err_parts.append(f"被拒权限: {', '.join(result.denied_actions)}")
+                    elif not result.error and result.tool_errors:
+                        err_parts.append(result.tool_errors[-1])
+                    err_msg = " | ".join(err_parts) if err_parts else "未知错误"
+                    await self._send_notice(room_id, f"── 回复失败：{err_msg[:180]} ──", level="error")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1835,8 +1913,14 @@ class AgyBridge:
             sender_name = str(event.get("sender_display_name") or sender_id or "")
             if sender_id and sender_name:
                 self._principal_names[sender_id] = sender_name
-            # Ignore own messages and system notice bars.
-            if sender_id == self.cfg.agent_id or sender_kind == "system":
+            # Ignore own messages and ordinary system notice bars.
+            # Explicitly wake-tagged system events (e.g. job_done) proceed when targeted at this agent.
+            is_targeted_system_wake = (
+                sender_kind == "system"
+                and bool(event.get("wake_agent"))
+                and bool(event.get("should_respond"))
+            )
+            if sender_id == self.cfg.agent_id or (sender_kind == "system" and not is_targeted_system_wake):
                 return
             room_id = str(event.get("room_id") or message.get("room_id") or "")
             if not room_id:
@@ -1863,7 +1947,16 @@ class AgyBridge:
                 )
                 return
 
-            self._turn_queue.put_nowait(event)
+            if is_targeted_system_wake:
+                if self._is_stale_or_duplicate_job_wake(event):
+                    return
+                job_meta = event.get("job_meta")
+                if isinstance(job_meta, dict):
+                    job_id = str(job_meta.get("job_id") or "").strip()
+                    if job_id:
+                        self._mark_job_seen(job_id)
+
+            self._enqueue_turn_event(event)
 
     async def run(self) -> None:
         """Main loop with automatic exponential-backoff WebSocket reconnection."""
@@ -2032,6 +2125,17 @@ def load_bridge_config(
     else:
         system_hint = None
 
+    raw_jobs_url = merged.get("jobs_url")
+    jobs_url: str | None = None
+    if isinstance(raw_jobs_url, str) and raw_jobs_url.strip():
+        jobs_url = raw_jobs_url.strip().rstrip("/")
+    elif "agents" in raw and isinstance(raw.get("jobs"), dict) and raw["jobs"].get("enabled"):
+        j_bind = str(raw["jobs"].get("internal_bind") or "127.0.0.1").strip()
+        j_port = int(raw["jobs"].get("internal_port") or 8781)
+        if j_port > 0:
+            url_host = f"[{j_bind}]" if ":" in j_bind else j_bind
+            jobs_url = f"http://{url_host}:{j_port}"
+
     return BridgeConfig(
         server_url=server_url,
         agent_id=resolved_agent_id,
@@ -2062,6 +2166,7 @@ def load_bridge_config(
         outbound_media_enabled=outbound_media_enabled,
         mcp_enabled=mcp_enabled,
         allowed_sticker_packs=allowed_sticker_packs,
+        jobs_url=jobs_url,
         system_hint=system_hint,
         extra_env=extra_env,
     )

@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
+DEFAULT_JOBS_MAX_LOG_BYTES = 50 * 1024 * 1024  # 50 MiB
+DEFAULT_JOBS_MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_JOBS_MAX_TAIL_BYTES = 64 * 1024  # 64 KiB
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "host": "127.0.0.1",
@@ -32,6 +36,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "worker_mode": False,
         "idle_unload_seconds": 600.0,
         "worker_command": [],
+    },
+    "jobs": {
+        "enabled": False,
+        "internal_bind": "127.0.0.1",
+        "internal_port": 8781,
+        "max_log_bytes": DEFAULT_JOBS_MAX_LOG_BYTES,
+        "max_total_bytes": DEFAULT_JOBS_MAX_TOTAL_BYTES,
+        "retention_days": 7.0,
+        "max_jobs": 200,
+        "max_tail_bytes": DEFAULT_JOBS_MAX_TAIL_BYTES,
     },
     "allowed_origins": [],
     "agents": [],
@@ -61,6 +75,18 @@ class SttConfig:
 
 
 @dataclass(frozen=True)
+class JobsConfig:
+    enabled: bool = False
+    internal_bind: str = "127.0.0.1"
+    internal_port: int = 8781
+    max_log_bytes: int = DEFAULT_JOBS_MAX_LOG_BYTES
+    max_total_bytes: int = DEFAULT_JOBS_MAX_TOTAL_BYTES
+    retention_days: float = 7.0
+    max_jobs: int = 200
+    max_tail_bytes: int = DEFAULT_JOBS_MAX_TAIL_BYTES
+
+
+@dataclass(frozen=True)
 class AppConfig:
     host: str = "127.0.0.1"
     port: int = 8780
@@ -71,6 +97,7 @@ class AppConfig:
     sticker_roots: tuple[str, ...] = ()
     themes_dir: Path | None = None
     stt: SttConfig = field(default_factory=SttConfig)
+    jobs: JobsConfig = field(default_factory=JobsConfig)
     allowed_origins: tuple[str, ...] = ()
     agents: tuple[dict[str, Any], ...] = ()
     config_path: Path | None = None
@@ -112,6 +139,10 @@ def _merge_config(defaults: dict[str, Any], loaded: dict[str, Any]) -> dict[str,
             stt_merged = dict(defaults["stt"])
             stt_merged.update(value)
             merged["stt"] = stt_merged
+        elif key == "jobs" and isinstance(value, dict):
+            jobs_merged = dict(defaults["jobs"])
+            jobs_merged.update(value)
+            merged["jobs"] = jobs_merged
         else:
             merged[key] = value
     return merged
@@ -197,6 +228,41 @@ def _validate_and_build(raw: dict[str, Any], *, base_dir: Path, config_path: Pat
     if isinstance(themes_dir_raw, str) and themes_dir_raw.strip():
         themes_dir = _resolve_dir(themes_dir_raw, base_dir, "themes")
 
+    jobs_raw = raw.get("jobs", {})
+    if not isinstance(jobs_raw, dict):
+        raise ValueError("config.jobs must be an object")
+    internal_bind = str(jobs_raw.get("internal_bind", "127.0.0.1") or "127.0.0.1").strip()
+    if internal_bind not in LOOPBACK_HOSTS:
+        raise ValueError("config.jobs.internal_bind must be a loopback address (127.0.0.1, ::1, or localhost)")
+    internal_port = jobs_raw.get("internal_port", 8781)
+    if isinstance(internal_port, bool) or not isinstance(internal_port, int) or not (0 <= internal_port <= 65535):
+        raise ValueError("config.jobs.internal_port must be an integer between 0 and 65535")
+    max_log_bytes = jobs_raw.get("max_log_bytes", DEFAULT_JOBS_MAX_LOG_BYTES)
+    if isinstance(max_log_bytes, bool) or not isinstance(max_log_bytes, int) or max_log_bytes <= 0:
+        raise ValueError("config.jobs.max_log_bytes must be a positive integer")
+    max_total_bytes = jobs_raw.get("max_total_bytes", DEFAULT_JOBS_MAX_TOTAL_BYTES)
+    if isinstance(max_total_bytes, bool) or not isinstance(max_total_bytes, int) or max_total_bytes <= 0:
+        raise ValueError("config.jobs.max_total_bytes must be a positive integer")
+    retention_days = jobs_raw.get("retention_days", 7.0)
+    if isinstance(retention_days, bool) or not isinstance(retention_days, (int, float)) or retention_days <= 0:
+        raise ValueError("config.jobs.retention_days must be a positive number")
+    max_jobs = jobs_raw.get("max_jobs", 200)
+    if isinstance(max_jobs, bool) or not isinstance(max_jobs, int) or max_jobs <= 0:
+        raise ValueError("config.jobs.max_jobs must be a positive integer")
+    max_tail_bytes = jobs_raw.get("max_tail_bytes", DEFAULT_JOBS_MAX_TAIL_BYTES)
+    if isinstance(max_tail_bytes, bool) or not isinstance(max_tail_bytes, int) or max_tail_bytes <= 0:
+        raise ValueError("config.jobs.max_tail_bytes must be a positive integer")
+    jobs = JobsConfig(
+        enabled=bool(jobs_raw.get("enabled", False)),
+        internal_bind=internal_bind,
+        internal_port=internal_port,
+        max_log_bytes=max_log_bytes,
+        max_total_bytes=max_total_bytes,
+        retention_days=float(retention_days),
+        max_jobs=max_jobs,
+        max_tail_bytes=max_tail_bytes,
+    )
+
     return AppConfig(
         host=host.strip(),
         port=port,
@@ -207,6 +273,7 @@ def _validate_and_build(raw: dict[str, Any], *, base_dir: Path, config_path: Pat
         sticker_roots=tuple(sticker_roots),
         themes_dir=themes_dir,
         stt=stt,
+        jobs=jobs,
         allowed_origins=tuple(allowed_origins_raw),
         agents=tuple(dict(a) for a in agents_raw),
         config_path=config_path,

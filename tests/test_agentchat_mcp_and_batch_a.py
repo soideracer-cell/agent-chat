@@ -246,6 +246,11 @@ class TestBatchAAndMcp(AioHTTPTestCase):
                 "update_display_name",
                 "set_status",
                 "clear_status",
+                "run_job",
+                "job_status",
+                "job_logs",
+                "list_jobs",
+                "cancel_job",
             ],
         )
 

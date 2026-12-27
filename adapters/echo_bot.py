@@ -58,6 +58,10 @@ def _parts_to_text(parts: list[dict[str, Any]]) -> str:
             chunks.append(f"[语音: {tr}]" if tr else "[语音]")
         elif ptype == "sticker":
             chunks.append(f"[表情: {part.get('label') or part.get('id')}]")
+        elif ptype == "notice":
+            t = str(part.get("text") or "").strip()
+            if t:
+                chunks.append(t)
     return " ".join(chunks).strip()
 
 
@@ -192,7 +196,12 @@ class EchoBot:
         sender_kind = str(message.get("sender_kind") or "")
         room_id = str(event.get("room_id") or message.get("room_id") or "")
         room_kind = str(event.get("room_kind") or "dm")
-        if not room_id or sender_id == self.self_id or sender_kind == "system":
+        is_targeted_system_wake = (
+            sender_kind == "system"
+            and bool(event.get("wake_agent"))
+            and bool(event.get("should_respond"))
+        )
+        if not room_id or sender_id == self.self_id or (sender_kind == "system" and not is_targeted_system_wake):
             return
 
         # Respect server-computed should_respond (fallback to legacy DM rule if absent).

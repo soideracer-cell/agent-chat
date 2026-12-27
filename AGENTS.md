@@ -28,6 +28,7 @@
    - 发送消息时自动推进发送者自己的 `read_cursors.last_read_seq`。
 6. **不硬编码私有路径**：Agent 工作区路径、表情包目录等一律通过 `data/config.json` 配置挂载，核心代码保持通用。
 7. **防 XSS**：聊天正文 Markdown 渲染严格转义 HTML，禁止把未清洗的用户或模型输出写入 `innerHTML`。
+8. **长任务脱离回合**：预计耗时接近/超过 **3 分钟**的命令统一走 `run_job`（内部 `127.0.0.1` 回环口 `jobs.internal_port`，默认关闭且绝不暴露在 Tailscale 主端口），不靠硬拉 `turn_timeout` 扛长活，且 `env` 值与未脱敏密钥参数绝不落盘。
 
 ## 4. 验证与进度同步
 - 后端改动后运行：`python -m unittest discover -s tests -v`。

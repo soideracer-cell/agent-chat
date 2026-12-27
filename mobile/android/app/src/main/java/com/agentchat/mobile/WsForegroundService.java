@@ -12,6 +12,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkRequest;
@@ -57,6 +59,8 @@ public class WsForegroundService extends Service {
     private static final int NOTIFICATION_ID_SERVICE = 1001;
     private static final int NOTIFICATION_ID_TEST = 2999;
     private static final int REQ_WATCHDOG = 3001;
+    private static final int NOTIFICATION_ACCENT_COLOR = 0xFF8B5CF6;
+    private static volatile Bitmap cachedLargeIcon = null;
 
     private static final long MIN_BACKOFF_MS = 1500L;
     private static final long MAX_BACKOFF_MS = 30000L;
@@ -186,6 +190,21 @@ public class WsForegroundService extends Service {
         }
     }
 
+    @Nullable
+    private static Bitmap getNotificationLargeIcon(Context ctx) {
+        Bitmap icon = cachedLargeIcon;
+        if (icon != null && !icon.isRecycled()) {
+            return icon;
+        }
+        try {
+            icon = BitmapFactory.decodeResource(ctx.getResources(), R.mipmap.ic_launcher_round);
+            cachedLargeIcon = icon;
+            return icon;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static String sendTestNotification(Context ctx) {
         JSONObject result = new JSONObject();
         try {
@@ -219,8 +238,9 @@ public class WsForegroundService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             );
 
-            Notification notification = new NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
-                .setSmallIcon(android.R.drawable.stat_notify_chat)
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, CHANNEL_MESSAGES)
+                .setSmallIcon(R.drawable.ic_stat_agentchat)
+                .setColor(NOTIFICATION_ACCENT_COLOR)
                 .setContentTitle("AgentChat 测试通知")
                 .setContentText(body)
                 .setTicker("AgentChat: " + body)
@@ -233,8 +253,12 @@ public class WsForegroundService extends Service {
                 .setShowWhen(true)
                 .setOnlyAlertOnce(false)
                 .setAutoCancel(true)
-                .setContentIntent(pi)
-                .build();
+                .setContentIntent(pi);
+            Bitmap largeIcon = getNotificationLargeIcon(ctx);
+            if (largeIcon != null) {
+                builder.setLargeIcon(largeIcon);
+            }
+            Notification notification = builder.build();
 
             nm.notify(NOTIFICATION_ID_TEST, notification);
             long now = System.currentTimeMillis();
@@ -641,16 +665,21 @@ public class WsForegroundService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        return new NotificationCompat.Builder(this, CHANNEL_SERVICE)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_SERVICE)
+            .setSmallIcon(R.drawable.ic_stat_agentchat)
+            .setColor(NOTIFICATION_ACCENT_COLOR)
             .setContentTitle("AgentChat")
             .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setContentIntent(pi)
-            .build();
+            .setContentIntent(pi);
+        Bitmap largeIcon = getNotificationLargeIcon(this);
+        if (largeIcon != null) {
+            builder.setLargeIcon(largeIcon);
+        }
+        return builder.build();
     }
 
     private static void ensureChannels(Context ctx) {
@@ -961,8 +990,9 @@ public class WsForegroundService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             );
 
-            Notification notification = new NotificationCompat.Builder(this, CHANNEL_MESSAGES)
-                .setSmallIcon(android.R.drawable.stat_notify_chat)
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_MESSAGES)
+                .setSmallIcon(R.drawable.ic_stat_agentchat)
+                .setColor(NOTIFICATION_ACCENT_COLOR)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setTicker(title + ": " + body)
@@ -975,8 +1005,12 @@ public class WsForegroundService extends Service {
                 .setShowWhen(true)
                 .setOnlyAlertOnce(false)
                 .setAutoCancel(true)
-                .setContentIntent(pi)
-                .build();
+                .setContentIntent(pi);
+            Bitmap largeIcon = getNotificationLargeIcon(this);
+            if (largeIcon != null) {
+                builder.setLargeIcon(largeIcon);
+            }
+            Notification notification = builder.build();
 
             nm.notify(notifyId, notification);
             diagPrefs(this).edit()

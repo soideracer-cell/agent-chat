@@ -953,6 +953,70 @@ code {
   word-break: break-word;
 }
 
+.msg-notice.is-multiline {
+  padding: 8px 12px;
+  border-radius: 12px;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  max-width: 94%;
+}
+
+.msg-job-notice {
+  padding: 0;
+  border-radius: 14px;
+  text-align: left;
+  max-width: 94%;
+  overflow: hidden;
+}
+
+.msg-job-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.msg-job-summary::-webkit-details-marker {
+  display: none;
+}
+
+.msg-job-summary-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-job-chevron {
+  flex: 0 0 auto;
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.msg-job-notice[open] .msg-job-chevron::after {
+  content: " ▾";
+}
+
+.msg-job-notice:not([open]) .msg-job-chevron::after {
+  content: " ▸";
+}
+
+.msg-job-body {
+  padding: 7px 12px 9px;
+  border-top: 1px solid rgba(128, 128, 128, 0.22);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
+  line-height: 1.45;
+  opacity: 0.92;
+}
+
 .msg-notice.is-warning {
   background: rgba(217, 119, 6, 0.14);
   color: var(--warning);
@@ -1462,15 +1526,23 @@ code {
 }
 
 .msg-bubble .part-file {
-  border: 0;
-  padding: 4px 2px;
-  background: transparent;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  padding: 9px 10px;
+  border-radius: 11px;
+  background: var(--surface-alt);
+  color: var(--fg);
+}
+
+.msg-bubble .part-file:first-child {
+  margin-top: 0;
 }
 
 .msg-row.is-self .msg-bubble .part-file {
-  border: 0;
-  padding: 4px 2px;
-  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  padding: 9px 10px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.14);
   color: #ffffff;
 }
 

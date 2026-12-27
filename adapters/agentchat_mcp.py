@@ -122,9 +122,11 @@ class AgentChatClient:
         token: str,
         *,
         default_room_id: str = "",
+        jobs_url: str | None = None,
         timeout: float = 30.0,
     ) -> None:
         self.server_url = server_url.rstrip("/")
+        self.jobs_url = (jobs_url or server_url).rstrip("/")
         self.token = token.strip()
         self.default_room_id = default_room_id.strip()
         self.timeout = timeout
@@ -140,11 +142,12 @@ class AgentChatClient:
         method: str,
         path: str,
         *,
+        base_url: str | None = None,
         json_body: dict[str, Any] | None = None,
         raw_body: bytes | None = None,
         content_type: str | None = None,
     ) -> dict[str, Any]:
-        url = f"{self.server_url}{path}"
+        url = f"{(base_url or self.server_url).rstrip('/')}{path}"
         headers = self._headers()
         data = raw_body
         if json_body is not None:
@@ -305,6 +308,61 @@ class AgentChatClient:
         if ttl_minutes is not None:
             body["ttl_minutes"] = ttl_minutes
         return self._request_json("PATCH", "/api/me/status", json_body=body)
+
+    def run_job(
+        self,
+        *,
+        argv: list[str],
+        cwd: str | None = None,
+        label: str | None = None,
+        room_id: str | None = None,
+        on_done: bool = True,
+        timeout_seconds: int = 0,
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        target_room = self._resolve_room_id(room_id)
+        body: dict[str, Any] = {
+            "argv": argv,
+            "room_id": target_room,
+            "on_done": bool(on_done),
+            "timeout_seconds": int(timeout_seconds),
+        }
+        if cwd is not None and cwd.strip():
+            body["cwd"] = cwd.strip()
+        if label is not None and label.strip():
+            body["label"] = label.strip()
+        if env:
+            body["env"] = env
+        return self._request_json("POST", "/api/agents/self/jobs", base_url=self.jobs_url, json_body=body)
+
+    def get_job(self, job_id: str) -> dict[str, Any]:
+        jid = urllib.parse.quote(job_id.strip(), safe="")
+        return self._request_json("GET", f"/api/agents/self/jobs/{jid}", base_url=self.jobs_url)
+
+    def get_job_logs(
+        self,
+        job_id: str,
+        *,
+        tail: int = 80,
+        offset: int | None = None,
+    ) -> dict[str, Any]:
+        jid = urllib.parse.quote(job_id.strip(), safe="")
+        params: dict[str, str] = {"tail": str(max(1, min(500, int(tail))))}
+        if offset is not None:
+            params["offset"] = str(max(0, int(offset)))
+        qs = urllib.parse.urlencode(params)
+        return self._request_json("GET", f"/api/agents/self/jobs/{jid}/logs?{qs}", base_url=self.jobs_url)
+
+    def list_jobs(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        clamped = max(1, min(200, int(limit)))
+        qs = urllib.parse.urlencode({"limit": str(clamped)})
+        payload = self._request_json("GET", f"/api/agents/self/jobs?{qs}", base_url=self.jobs_url)
+        items = payload.get("jobs")
+        return items if isinstance(items, list) else []
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        jid = urllib.parse.quote(job_id.strip(), safe="")
+        return self._request_json("POST", f"/api/agents/self/jobs/{jid}/cancel", base_url=self.jobs_url)
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -508,6 +566,81 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {},
         },
     },
+    {
+        "name": "run_job",
+        "description": (
+            "Launch a detached background command that survives turn timeouts and server restarts. "
+            "Use this for any task likely to approach or exceed 3 minutes (transcription, downloads, "
+            "ffmpeg, rendering, TTS, builds). Returns immediately with job_id and log_path; when finished "
+            "(if on_done=true), AgentChat posts a notice and wakes only you."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "argv": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Command argument array executed directly without a shell (e.g. ['python', 'script.py']).",
+                },
+                "cwd": {"type": "string", "description": "Optional absolute working directory (defaults to agent workspace_dir)."},
+                "label": {"type": "string", "description": "Optional short human-readable job label for notifications."},
+                "room_id": {"type": "string", "description": "Optional target room for on_done notification (defaults to AGENTCHAT_ROOM_ID)."},
+                "on_done": {"type": "boolean", "description": "Post completion notice and wake only this agent when finished (default true)."},
+                "timeout_seconds": {"type": "integer", "description": "Optional job timeout in seconds (0 = unlimited).", "minimum": 0},
+                "env": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional extra env vars applied only at launch (values are never persisted to disk).",
+                },
+            },
+            "required": ["argv"],
+        },
+    },
+    {
+        "name": "job_status",
+        "description": "Query the status, exit code, elapsed time, PIDs, and log_path of one of your background jobs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID returned by run_job."},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "job_logs",
+        "description": "Read the sanitized tail (or byte offset slice) of a background job log (hard capped at 64KB).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID returned by run_job."},
+                "tail": {"type": "integer", "description": "Number of tail lines to return (default 80, max 500).", "minimum": 1, "maximum": 500},
+                "offset": {"type": "integer", "description": "Optional byte offset to read forward from.", "minimum": 0},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "list_jobs",
+        "description": "List your background jobs (active jobs first, then newest completed).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Maximum number of jobs to return (default 20, max 200).", "minimum": 1, "maximum": 200},
+            },
+        },
+    },
+    {
+        "name": "cancel_job",
+        "description": "Terminate a running background job's entire process tree safely (checks PID creation time).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job ID returned by run_job."},
+            },
+            "required": ["job_id"],
+        },
+    },
 ]
 
 
@@ -573,6 +706,16 @@ class AgentChatMcpServer:
                 return self._tool_set_status(args)
             if name == "clear_status":
                 return self._tool_clear_status()
+            if name == "run_job":
+                return self._tool_run_job(args)
+            if name == "job_status":
+                return self._tool_job_status(args)
+            if name == "job_logs":
+                return self._tool_job_logs(args)
+            if name == "list_jobs":
+                return self._tool_list_jobs(args)
+            if name == "cancel_job":
+                return self._tool_cancel_job(args)
             return _format_tool_result(f"Unknown tool: {name}", is_error=True)
         except Exception as exc:
             return _format_tool_result(str(exc), is_error=True)
@@ -928,6 +1071,60 @@ class AgentChatMcpServer:
         res = self.client.update_my_status(clear=True)
         return _format_tool_result({"cleared": True, "principal": res.get("principal")})
 
+    def _tool_run_job(self, args: dict[str, Any]) -> dict[str, Any]:
+        argv_raw = args.get("argv")
+        if not isinstance(argv_raw, list) or not argv_raw or not all(isinstance(x, str) for x in argv_raw):
+            raise ValueError("argv must be a non-empty array of strings")
+        cwd = args.get("cwd") if isinstance(args.get("cwd"), str) else None
+        label = args.get("label") if isinstance(args.get("label"), str) else None
+        room_id = args.get("room_id") if isinstance(args.get("room_id"), str) else None
+        on_done = bool(args.get("on_done", True))
+        timeout_seconds = int(args.get("timeout_seconds", 0) or 0)
+        if timeout_seconds < 0:
+            raise ValueError("timeout_seconds must be >= 0")
+        env_raw = args.get("env")
+        env: dict[str, str] | None = None
+        if env_raw is not None:
+            if not isinstance(env_raw, dict):
+                raise ValueError("env must be an object mapping string keys to string values")
+            env = {str(k): str(v) for k, v in env_raw.items()}
+        res = self.client.run_job(
+            argv=argv_raw,
+            cwd=cwd,
+            label=label,
+            room_id=room_id,
+            on_done=on_done,
+            timeout_seconds=timeout_seconds,
+            env=env,
+        )
+        return _format_tool_result(res)
+
+    def _tool_job_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("job_id is required")
+        return _format_tool_result(self.client.get_job(job_id))
+
+    def _tool_job_logs(self, args: dict[str, Any]) -> dict[str, Any]:
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("job_id is required")
+        tail = int(args.get("tail", 80) or 80)
+        offset_raw = args.get("offset")
+        offset = int(offset_raw) if isinstance(offset_raw, int) and not isinstance(offset_raw, bool) else None
+        return _format_tool_result(self.client.get_job_logs(job_id, tail=tail, offset=offset))
+
+    def _tool_list_jobs(self, args: dict[str, Any]) -> dict[str, Any]:
+        limit = int(args.get("limit", 20) or 20)
+        jobs = self.client.list_jobs(limit=limit)
+        return _format_tool_result({"count": len(jobs), "jobs": jobs})
+
+    def _tool_cancel_job(self, args: dict[str, Any]) -> dict[str, Any]:
+        job_id = str(args.get("job_id") or "").strip()
+        if not job_id:
+            raise ValueError("job_id is required")
+        return _format_tool_result(self.client.cancel_job(job_id))
+
     def handle_request(self, req: dict[str, Any]) -> dict[str, Any] | None:
         method = req.get("method")
         req_id = req.get("id")
@@ -981,13 +1178,14 @@ def serve_stdio(server: AgentChatMcpServer) -> None:
 
 def main() -> None:
     server_url = os.environ.get("AGENTCHAT_SERVER_URL", "").strip()
+    jobs_url = os.environ.get("AGENTCHAT_JOBS_URL", "").strip() or None
     token = os.environ.get("AGENTCHAT_AGENT_TOKEN", "").strip()
     room_id = os.environ.get("AGENTCHAT_ROOM_ID", "").strip()
     allowed_packs = os.environ.get("AGENTCHAT_MCP_ALLOWED_PACKS", "").strip() or None
     if not server_url or not token:
         sys.stderr.write("agentchat_mcp: AGENTCHAT_SERVER_URL and AGENTCHAT_AGENT_TOKEN are required\n")
         sys.exit(2)
-    client = AgentChatClient(server_url, token, default_room_id=room_id)
+    client = AgentChatClient(server_url, token, default_room_id=room_id, jobs_url=jobs_url)
     serve_stdio(AgentChatMcpServer(client, allowed_packs=allowed_packs))
 
 

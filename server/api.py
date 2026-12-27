@@ -1349,3 +1349,160 @@ def create_api_handlers(
         "list_themes": handle_list_themes,
         "get_theme_css": handle_get_theme_css,
     }
+
+
+def _require_agent_bearer(request: web.Request) -> AuthContext:
+    auth = get_auth(request)
+    if auth.auth_method != "bearer_agent" or auth.principal_kind != "agent":
+        raise web.HTTPForbidden(
+            text='{"error":"agent_bearer_required"}',
+            content_type="application/json",
+        )
+    return auth
+
+
+def create_jobs_api_handlers(
+    db: Database,
+    config: AppConfig,
+    job_manager: Any,
+) -> dict[str, Any]:
+    """Handlers mounted exclusively on the loopback-only internal jobs listener."""
+
+    async def handle_create_job(request: web.Request) -> web.Response:
+        auth = _require_agent_bearer(request)
+        if not config.jobs.enabled:
+            return web.json_response({"error": "jobs_disabled"}, status=403)
+        body = await _read_json_object(request)
+
+        argv_raw = body.get("argv")
+        if (
+            not isinstance(argv_raw, list)
+            or not argv_raw
+            or not all(isinstance(x, str) for x in argv_raw)
+            or not argv_raw[0].strip()
+        ):
+            return web.json_response({"error": "invalid_argv"}, status=400)
+        argv = [str(x) for x in argv_raw]
+        if len(argv) > 256:
+            return web.json_response({"error": "argv_too_long"}, status=400)
+
+        room_id_raw = body.get("room_id")
+        if not isinstance(room_id_raw, str) or not room_id_raw.strip():
+            return web.json_response({"error": "room_id_required"}, status=400)
+        room_id = room_id_raw.strip()
+        room_row = db.get_room(room_id)
+        if room_row is None:
+            return web.json_response({"error": "room_not_found"}, status=404)
+        if not db.is_principal_in_room(room_id, auth.principal_id):
+            return web.json_response({"error": "forbidden"}, status=403)
+
+        cwd_raw = body.get("cwd")
+        if cwd_raw is not None and not isinstance(cwd_raw, str):
+            return web.json_response({"error": "invalid_cwd"}, status=400)
+
+        label_raw = body.get("label")
+        if label_raw is not None and not isinstance(label_raw, str):
+            return web.json_response({"error": "invalid_label"}, status=400)
+
+        on_done_raw = body.get("on_done", True)
+        if not isinstance(on_done_raw, bool):
+            return web.json_response({"error": "invalid_on_done"}, status=400)
+
+        timeout_raw = body.get("timeout_seconds", 0)
+        if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)) or timeout_raw < 0:
+            return web.json_response({"error": "invalid_timeout_seconds"}, status=400)
+        timeout_seconds = int(timeout_raw)
+
+        env_raw = body.get("env")
+        if env_raw is not None and not isinstance(env_raw, dict):
+            return web.json_response({"error": "invalid_env"}, status=400)
+
+        try:
+            job = await job_manager.create_job(
+                agent_id=auth.principal_id,
+                room_id=room_id,
+                argv=argv,
+                cwd=cwd_raw,
+                label=label_raw,
+                on_done=on_done_raw,
+                timeout_seconds=timeout_seconds,
+                env=env_raw,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": f"job_launch_failed: {exc}"}, status=500)
+        return web.json_response(job, status=201)
+
+    async def handle_list_jobs(request: web.Request) -> web.Response:
+        auth = _require_agent_bearer(request)
+        if not config.jobs.enabled:
+            return web.json_response({"error": "jobs_disabled"}, status=403)
+        limit_raw = request.query.get("limit", "20")
+        try:
+            limit = int(limit_raw)
+        except ValueError:
+            return web.json_response({"error": "invalid_limit"}, status=400)
+        jobs = await job_manager.list_jobs(agent_id=auth.principal_id, limit=limit)
+        return web.json_response({"jobs": jobs})
+
+    async def handle_get_job(request: web.Request) -> web.Response:
+        auth = _require_agent_bearer(request)
+        if not config.jobs.enabled:
+            return web.json_response({"error": "jobs_disabled"}, status=403)
+        job_id = request.match_info.get("job_id", "")
+        try:
+            job = await job_manager.get_job(job_id, agent_id=auth.principal_id)
+        except PermissionError:
+            return web.json_response({"error": "forbidden"}, status=403)
+        if job is None:
+            return web.json_response({"error": "job_not_found"}, status=404)
+        return web.json_response(job)
+
+    async def handle_get_job_logs(request: web.Request) -> web.Response:
+        auth = _require_agent_bearer(request)
+        if not config.jobs.enabled:
+            return web.json_response({"error": "jobs_disabled"}, status=403)
+        job_id = request.match_info.get("job_id", "")
+        tail_raw = request.query.get("tail", "80")
+        offset_raw = request.query.get("offset")
+        try:
+            tail = int(tail_raw)
+        except ValueError:
+            return web.json_response({"error": "invalid_tail"}, status=400)
+        offset: int | None = None
+        if offset_raw is not None and offset_raw.strip() != "":
+            try:
+                offset = int(offset_raw)
+                if offset < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                return web.json_response({"error": "invalid_offset"}, status=400)
+        try:
+            logs = await job_manager.get_logs(job_id, agent_id=auth.principal_id, tail=tail, offset=offset)
+        except PermissionError:
+            return web.json_response({"error": "forbidden"}, status=403)
+        if logs is None:
+            return web.json_response({"error": "job_not_found"}, status=404)
+        return web.json_response(logs)
+
+    async def handle_cancel_job(request: web.Request) -> web.Response:
+        auth = _require_agent_bearer(request)
+        if not config.jobs.enabled:
+            return web.json_response({"error": "jobs_disabled"}, status=403)
+        job_id = request.match_info.get("job_id", "")
+        try:
+            res = await job_manager.cancel_job(job_id, agent_id=auth.principal_id)
+        except PermissionError:
+            return web.json_response({"error": "forbidden"}, status=403)
+        if res is None:
+            return web.json_response({"error": "job_not_found"}, status=404)
+        return web.json_response(res)
+
+    return {
+        "create_job": handle_create_job,
+        "list_jobs": handle_list_jobs,
+        "get_job": handle_get_job,
+        "get_job_logs": handle_get_job_logs,
+        "cancel_job": handle_cancel_job,
+    }

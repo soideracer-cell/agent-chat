@@ -11,11 +11,12 @@ from pathlib import Path
 from aiohttp import web
 
 from . import __version__
-from .api import create_api_handlers
+from .api import create_api_handlers, create_jobs_api_handlers
 from .assets import AssetStore, cleanup_temp_dir
 from .auth import AUTH_CTX_KEY, _normalize_origin, get_auth, is_origin_allowed, resolve_request_auth, validate_origin
-from .config import AppConfig, load_config
+from .config import AppConfig, LOOPBACK_HOSTS, load_config
 from .db import Database
+from .jobs import JobManager
 from .reminders import ReminderScheduler
 from .stt import SttQueue
 from .ws import WsHub
@@ -26,6 +27,8 @@ ASSET_STORE_KEY = web.AppKey("asset_store", AssetStore)
 WS_HUB_KEY = web.AppKey("ws_hub", WsHub)
 STT_QUEUE_KEY = web.AppKey("stt_queue", SttQueue)
 REMINDER_SCHEDULER_KEY = web.AppKey("reminder_scheduler", ReminderScheduler)
+JOB_MANAGER_KEY = web.AppKey("job_manager", JobManager)
+JOBS_RUNNER_KEY = web.AppKey("jobs_runner", web.AppRunner)
 START_TIME_KEY = web.AppKey("start_time", float)
 
 _PUBLIC_API_ROUTES: frozenset[tuple[str, str]] = frozenset(
@@ -141,6 +144,7 @@ async def handle_health(request: web.Request) -> web.Response:
             "stt_enabled": config.stt.enabled,
             "stt_backend": config.stt.backend,
             "stt_worker_mode": config.stt.worker_mode,
+            "jobs_enabled": config.jobs.enabled,
             "max_upload_bytes": config.max_upload_bytes,
         }
     )
@@ -218,6 +222,43 @@ def _seed_configured_agents(db: Database, config: AppConfig) -> None:
         db.ensure_dm_room("owner", agent_id, peer_id=agent_id)
 
 
+@web.middleware
+async def jobs_loopback_auth_middleware(
+    request: web.Request,
+    handler: web.typedefs.Handler,
+) -> web.StreamResponse:
+    remote = (request.remote or "").strip()
+    if remote not in LOOPBACK_HOSTS:
+        return web.json_response({"error": "loopback_only"}, status=403)
+    db = request.app[DB_KEY]
+    auth_ctx, explicit_bearer_failed = resolve_request_auth(request, db)
+    if explicit_bearer_failed or auth_ctx is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    if auth_ctx.auth_method != "bearer_agent" or auth_ctx.principal_kind != "agent":
+        return web.json_response({"error": "agent_bearer_required"}, status=403)
+    request[AUTH_CTX_KEY] = auth_ctx
+    return await handler(request)
+
+
+def create_jobs_app(
+    db: Database,
+    config: AppConfig,
+    job_manager: JobManager,
+) -> web.Application:
+    """Create the loopback-only internal aiohttp app exposing ONLY `/api/agents/self/jobs*`."""
+    jobs_app = web.Application(middlewares=[security_headers_middleware, jobs_loopback_auth_middleware])
+    jobs_app[CONFIG_KEY] = config
+    jobs_app[DB_KEY] = db
+    jobs_app[JOB_MANAGER_KEY] = job_manager
+    handlers = create_jobs_api_handlers(db, config, job_manager)
+    jobs_app.router.add_post("/api/agents/self/jobs", handlers["create_job"])
+    jobs_app.router.add_get("/api/agents/self/jobs", handlers["list_jobs"])
+    jobs_app.router.add_get("/api/agents/self/jobs/{job_id}", handlers["get_job"])
+    jobs_app.router.add_get("/api/agents/self/jobs/{job_id}/logs", handlers["get_job_logs"])
+    jobs_app.router.add_post("/api/agents/self/jobs/{job_id}/cancel", handlers["cancel_job"])
+    return jobs_app
+
+
 async def _on_startup(app: web.Application) -> None:
     config = app[CONFIG_KEY]
     config.ensure_dirs()
@@ -227,9 +268,33 @@ async def _on_startup(app: web.Application) -> None:
     _seed_configured_agents(db, config)
     app[STT_QUEUE_KEY].start()
     app[REMINDER_SCHEDULER_KEY].start()
+    if config.jobs.enabled:
+        job_manager = app[JOB_MANAGER_KEY]
+        await job_manager.reconcile_all()
+        job_manager.start()
+        jobs_app = create_jobs_app(db, config, job_manager)
+        runner = web.AppRunner(jobs_app)
+        await runner.setup()
+        site = web.TCPSite(runner, host=config.jobs.internal_bind, port=config.jobs.internal_port)
+        await site.start()
+        # Capture actual bound port (supports internal_port=0 in isolated tests).
+        bound_host = config.jobs.internal_bind
+        bound_port = config.jobs.internal_port
+        server_obj = getattr(site, "_server", None)
+        if server_obj is not None and getattr(server_obj, "sockets", None):
+            sockname = server_obj.sockets[0].getsockname()
+            if isinstance(sockname, tuple) and len(sockname) >= 2:
+                bound_host, bound_port = str(sockname[0]), int(sockname[1])
+        url_host = f"[{bound_host}]" if ":" in bound_host else bound_host
+        job_manager.internal_url = f"http://{url_host}:{bound_port}"
+        app[JOBS_RUNNER_KEY] = runner
 
 
 async def _on_cleanup(app: web.Application) -> None:
+    runner = app.get(JOBS_RUNNER_KEY)
+    if runner is not None:
+        await runner.cleanup()
+    await app[JOB_MANAGER_KEY].stop()
     await app[REMINDER_SCHEDULER_KEY].stop()
     await app[STT_QUEUE_KEY].stop()
     await app[WS_HUB_KEY].shutdown()
@@ -242,6 +307,7 @@ def create_app(
     config_path: Path | None = None,
     stt_transcriber: object | None = None,
     reminder_tick_seconds: float = 1.0,
+    jobs_tick_seconds: float = 1.0,
 ) -> web.Application:
     """Create and configure the AgentChat aiohttp application."""
     resolved_config = config if config is not None else load_config(config_path)
@@ -256,6 +322,7 @@ def create_app(
     ws_hub = WsHub(db, resolved_config)
     stt_queue = SttQueue(db, resolved_config, ws_hub, transcriber=stt_transcriber)  # type: ignore[arg-type]
     reminder_scheduler = ReminderScheduler(db, ws_hub, tick_seconds=reminder_tick_seconds)
+    job_manager = JobManager(db, resolved_config, ws_hub, tick_seconds=jobs_tick_seconds)
     api = create_api_handlers(
         db,
         resolved_config,
@@ -273,6 +340,7 @@ def create_app(
     app[WS_HUB_KEY] = ws_hub
     app[STT_QUEUE_KEY] = stt_queue
     app[REMINDER_SCHEDULER_KEY] = reminder_scheduler
+    app[JOB_MANAGER_KEY] = job_manager
     app[START_TIME_KEY] = time.monotonic()
 
     app.on_startup.append(_on_startup)

@@ -421,6 +421,46 @@ function buildFileExtBadge(name, mimeType) {
   return m.slice(0, 4).toUpperCase();
 }
 
+function buildCollapsibleJobNotice(noticeText, level) {
+  if (typeof noticeText !== "string" || !noticeText.includes("\n")) return null;
+  const lines = noticeText.split("\n");
+  const first = (lines[0] || "").trim();
+  const headerMatch = first.match(/^\[(长任务(?:已完成|执行失败|已取消|已超时|已失联|已结束))\]\s*(.*)$/);
+  if (!headerMatch) return null;
+
+  const title = headerMatch[1];
+  const rest = (headerMatch[2] || "").replace(/\s*\(job_[0-9a-f]+\)\s*$/i, "").trim();
+  const stateLine = (lines[1] || "").trim();
+  const elapsedMatch = stateLine.match(/用时[：:]\s*([^\s|]+)/);
+  const codeMatch = stateLine.match(/\(code=([^)]+)\)/);
+
+  const summaryBits = [title];
+  if (rest) summaryBits.push(rest);
+  if (level === "error" && codeMatch) summaryBits.push(`code=${codeMatch[1]}`);
+  if (elapsedMatch) summaryBits.push(elapsedMatch[1]);
+
+  const details = document.createElement("details");
+  details.className = `msg-notice msg-job-notice is-${level}`;
+
+  const summary = document.createElement("summary");
+  summary.className = "msg-job-summary";
+  const labelSpan = document.createElement("span");
+  labelSpan.className = "msg-job-summary-text";
+  labelSpan.textContent = summaryBits.join(" · ");
+  const chevron = document.createElement("span");
+  chevron.className = "msg-job-chevron";
+  chevron.setAttribute("aria-hidden", "true");
+  chevron.textContent = "详情";
+  summary.append(labelSpan, chevron);
+
+  const body = document.createElement("div");
+  body.className = "msg-job-body";
+  body.textContent = noticeText;
+
+  details.append(summary, body);
+  return details;
+}
+
 export function buildMessageRow(msg, ctx) {
   const {
     myPrincipalId,
@@ -468,11 +508,18 @@ export function buildMessageRow(msg, ctx) {
     row.dataset.seq = String(msg.seq);
     const pills = parts.length ? parts : [{ type: "notice", level: "info", text: "" }];
     for (const part of pills) {
-      const pill = document.createElement("div");
       const level = part.level || "info";
-      pill.className = `msg-notice is-${level}`;
-      pill.textContent = part.text || summarizeParts([part]);
-      row.appendChild(pill);
+      const noticeText = part.text || summarizeParts([part]);
+      const jobCard = buildCollapsibleJobNotice(noticeText, level);
+      if (jobCard) {
+        row.appendChild(jobCard);
+      } else {
+        const pill = document.createElement("div");
+        const isMultiline = typeof noticeText === "string" && noticeText.includes("\n");
+        pill.className = `msg-notice is-${level}${isMultiline ? " is-multiline" : ""}`;
+        pill.textContent = noticeText;
+        row.appendChild(pill);
+      }
     }
     return row;
   }
@@ -674,6 +721,7 @@ export function buildMessageRow(msg, ctx) {
         btn.appendChild(img);
         bubble.appendChild(btn);
       } else if (part.type === "file") {
+        flushInlineFlow();
         const hasAsset = Boolean(part.asset_id);
         const path = hasAsset ? api.assetPath(part.asset_id) : "";
         const card = document.createElement(hasAsset ? "a" : "div");
@@ -711,6 +759,7 @@ export function buildMessageRow(msg, ctx) {
         if (hasAsset) card.appendChild(createIconSpan("download"));
         bubble.appendChild(card);
       } else if (part.type === "voice") {
+        flushInlineFlow();
         const voiceWrap = document.createElement("div");
         voiceWrap.className = "part-voice";
 
