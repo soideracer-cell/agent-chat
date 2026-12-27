@@ -1,0 +1,19 @@
+{
+  "name": "agentchat-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AgentChat Capacitor Android wrapper (M4)",
+  "scripts": {
+    "sync:web": "node scripts/sync-web.mjs",
+    "cap:sync": "npm run sync:web && npx cap sync android",
+    "build:debug": "npm run cap:sync && node scripts/gradle-build.mjs assembleDebug",
+    "build:release": "npm run cap:sync && node scripts/gradle-build.mjs assembleRelease"
+  },
+  "dependencies": {
+    "@capacitor/android": "7.6.11",
+    "@capacitor/core": "7.6.11"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "7.6.11"
+  }
+}

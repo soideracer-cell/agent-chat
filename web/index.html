@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f5f6fa" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0e1116" media="(prefers-color-scheme: dark)" />
+  <title>AgentChat</title>
+  <link rel="icon" type="image/png" href="./favicon.png" />
+  <script>
+    try {
+      var _t = localStorage.getItem("agentchat.theme") || "system";
+      document.documentElement.setAttribute("data-theme", _t);
+      var _d = _t === "dark" || _t === "starlight-neko" || (_t === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.setAttribute("data-theme-mode", _d ? "dark" : "light");
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./themes/starlight-neko.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Loading splash -->
+    <section id="view-boot" class="view view-boot is-active" aria-label="正在加载">
+      <div class="boot-card">
+        <div class="brand-mark" aria-hidden="true">✦</div>
+        <h1 class="boot-title">AgentChat</h1>
+        <p class="boot-sub">正在连接服务…</p>
+      </div>
+    </section>
+
+    <!-- Pairing view (T2.2) -->
+    <section id="view-pair" class="view view-pair" aria-label="首次配对">
+      <header class="topbar topbar-minimal">
+        <div class="topbar-center">
+          <span class="topbar-title">连接 AgentChat</span>
+        </div>
+      </header>
+      <main class="pair-scroll">
+        <div class="pair-hero">
+          <div class="brand-mark brand-mark-lg" aria-hidden="true">✦</div>
+          <h1>配对你的设备</h1>
+          <p class="muted-text">使用电脑终端生成的 12 位一次性配对码绑定本设备。一次配对，长期免登。</p>
+        </div>
+
+        <form id="pair-form" class="card pair-form" autocomplete="off">
+          <label class="field">
+            <span class="field-label">服务器地址</span>
+            <input
+              id="pair-server-input"
+              class="input"
+              type="url"
+              inputmode="url"
+              placeholder="http://100.x.y.z:8780"
+              spellcheck="false"
+              required
+            />
+          </label>
+
+          <label class="field">
+            <span class="field-label">配对码</span>
+            <div class="field-row">
+              <input
+                id="pair-code-input"
+                class="input input-mono"
+                type="text"
+                placeholder="XXXX-XXXX-XXXX"
+                autocapitalize="characters"
+                spellcheck="false"
+                required
+              />
+              <button id="btn-pair-scan" class="btn btn-icon-label" type="button" title="原生扫码配对">
+                <span class="icon-svg" data-icon="qr"></span>
+                <span>扫码</span>
+              </button>
+            </div>
+            <span class="field-hint">支持直接粘贴 <code>agentchat://pair?...</code> 链接</span>
+          </label>
+
+          <label class="field">
+            <span class="field-label">设备名称</span>
+            <input
+              id="pair-device-input"
+              class="input"
+              type="text"
+              maxlength="100"
+              placeholder="例如：Android-Phone"
+              required
+            />
+          </label>
+
+          <p id="pair-error" class="form-error" role="alert" hidden></p>
+
+          <button id="btn-pair-submit" class="btn btn-primary btn-block" type="submit">
+            开始配对
+          </button>
+        </form>
+
+        <p class="pair-footnote muted-text">
+          在电脑上运行 <code>python -m server pair</code> 获取配对码与二维码
+        </p>
+      </main>
+    </section>
+
+    <!-- Rooms / Friends List view (T2.1) -->
+    <section id="view-rooms" class="view view-rooms" aria-label="会话列表">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="brand-dot" aria-hidden="true">✦</span>
+          <h1 class="topbar-heading">消息</h1>
+          <span id="conn-badge" class="conn-badge" hidden>重连中</span>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-new-group" class="icon-btn" type="button" aria-label="新建群聊" title="新建群聊">
+            <span class="icon-svg" data-icon="plus"></span>
+          </button>
+          <button id="btn-open-devices" class="icon-btn" type="button" aria-label="设备管理" title="设备管理">
+            <span class="icon-svg" data-icon="devices"></span>
+          </button>
+        </div>
+      </header>
+
+      <div id="rooms-conn-bar" class="conn-banner is-offline" hidden>
+        <span>当前离线 · 显示本地缓存</span>
+      </div>
+
+      <main id="rooms-scroll" class="rooms-scroll">
+        <ul id="rooms-list" class="rooms-list" role="list"></ul>
+        <div id="rooms-empty" class="empty-state" hidden>
+          <div class="empty-emoji" aria-hidden="true">🌙</div>
+          <p class="empty-title">暂无会话好友</p>
+          <p class="muted-text">在电脑端 <code>data/config.json</code> 配置 Agent 好友位后即可开聊</p>
+        </div>
+      </main>
+    </section>
+
+    <!-- 1v1 Chat view (T2.1, T2.3 - T2.6) -->
+    <section id="view-chat" class="view view-chat" aria-label="聊天详情">
+      <header class="topbar chat-header">
+        <button id="btn-chat-back" class="icon-btn" type="button" aria-label="返回会话列表">
+          <span class="icon-svg" data-icon="back"></span>
+        </button>
+        <div class="chat-peer">
+          <div id="chat-peer-name" class="chat-peer-name">好友</div>
+          <div class="chat-peer-status">
+            <span id="chat-peer-dot" class="status-dot"></span>
+            <span id="chat-peer-status-text">离线</span>
+            <span id="chat-peer-mood" class="mood-pill mood-pill-header" hidden></span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-chat-group-settings" class="icon-btn" type="button" aria-label="群设置" title="群设置" hidden>
+            <span class="icon-svg" data-icon="users"></span>
+          </button>
+          <button id="btn-chat-search" class="icon-btn" type="button" aria-label="搜索聊天记录" title="搜索">
+            <span class="icon-svg" data-icon="search"></span>
+          </button>
+          <button id="btn-chat-slash-top" class="icon-btn" type="button" aria-label="快捷指令" title="快捷指令">
+            <span class="icon-svg" data-icon="slash"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Room message search panel (T6.2) -->
+      <div id="search-panel" class="search-panel" hidden>
+        <form id="search-form" class="search-bar">
+          <span class="icon-svg search-bar-icon" data-icon="search"></span>
+          <input
+            id="search-input"
+            class="search-input"
+            type="search"
+            placeholder="搜索当前会话消息…"
+            enterkeyhint="search"
+            autocomplete="off"
+          />
+          <button id="btn-search-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭搜索">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </form>
+        <div id="search-meta" class="search-meta" hidden></div>
+        <div id="search-results" class="search-results" role="list"></div>
+      </div>
+
+      <div id="chat-conn-bar" class="conn-banner" hidden>
+        <span>连接已断开，正在重连…</span>
+      </div>
+
+      <main id="chat-scroll" class="chat-scroll">
+        <div class="load-more-wrap">
+          <button id="btn-load-more" class="btn-chip" type="button" hidden>加载更早消息</button>
+        </div>
+        <div id="messages-list" class="messages-list" role="log" aria-live="polite"></div>
+        <div id="typing-indicator" class="typing-row" hidden>
+          <div class="typing-avatar" id="typing-avatar"></div>
+          <div class="typing-bubble">
+            <span class="typing-text">正在思考</span>
+            <span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          </div>
+        </div>
+      </main>
+
+      <button id="btn-scroll-bottom" class="scroll-bottom-btn" type="button" aria-label="回到底部" hidden>
+        <span class="icon-svg" data-icon="down"></span>
+        <span id="scroll-bottom-count" class="badge-pill" hidden></span>
+      </button>
+
+      <!-- Composer dock -->
+      <footer class="composer-wrap">
+        <!-- @ Mention autocomplete menu (group rooms, T6.5) -->
+        <div id="mention-menu" class="mention-menu" role="listbox" aria-label="提及群成员" hidden></div>
+
+        <!-- Quick slash bar (T6.1) -->
+        <div id="slash-bar" class="slash-bar" hidden>
+          <button class="slash-chip" type="button" data-cmd="/new">
+            <strong>/new</strong><span>新会话</span>
+          </button>
+          <button class="slash-chip" type="button" data-cmd="/stop">
+            <strong>/stop</strong><span>中止回复</span>
+          </button>
+          <button class="slash-chip" type="button" data-cmd="/status">
+            <strong>/status</strong><span>查看状态</span>
+          </button>
+          <button class="slash-chip" type="button" data-cmd-action="open-model">
+            <strong>/model</strong><span>切换模型</span>
+          </button>
+        </div>
+
+        <!-- Reply preview bar -->
+        <div id="reply-bar" class="reply-bar" hidden>
+          <div class="reply-bar-accent"></div>
+          <div class="reply-bar-body">
+            <span id="reply-bar-author" class="reply-bar-author"></span>
+            <span id="reply-bar-snippet" class="reply-bar-snippet"></span>
+          </div>
+          <button id="btn-reply-cancel" class="icon-btn icon-btn-sm" type="button" aria-label="取消引用">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+
+        <!-- Pending attachment draft bar -->
+        <div id="draft-bar" class="draft-bar" hidden></div>
+
+        <!-- Compact upload status bar -->
+        <div id="upload-status" class="upload-status" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="upload-status-text">正在上传…</span>
+        </div>
+
+        <!-- Main input row -->
+        <div class="composer-row">
+          <button id="btn-voice-toggle" class="icon-btn composer-btn" type="button" aria-label="切换语音输入" title="语音">
+            <span class="icon-svg" data-icon="mic"></span>
+          </button>
+
+          <div class="composer-main">
+            <textarea
+              id="composer-input"
+              class="composer-input"
+              rows="1"
+              placeholder="发消息，或输入 /new /stop…"
+              enterkeyhint="send"
+            ></textarea>
+            <button id="btn-hold-talk" class="hold-talk-btn" type="button" hidden>
+              按住 说话
+            </button>
+          </div>
+
+          <button id="btn-sticker-toggle" class="icon-btn composer-btn" type="button" aria-label="表情包" title="表情包">
+            <span class="icon-svg" data-icon="sticker"></span>
+          </button>
+
+          <button id="btn-attach-toggle" class="icon-btn composer-btn" type="button" aria-label="更多功能" title="更多">
+            <span class="icon-svg" data-icon="plus"></span>
+          </button>
+
+          <button id="btn-send" class="send-btn" type="button" aria-label="发送" hidden>
+            <span class="icon-svg" data-icon="send"></span>
+          </button>
+        </div>
+
+        <!-- Attachment drawer (T2.4) -->
+        <div id="drawer-attach" class="drawer drawer-attach" hidden>
+          <div class="attach-grid">
+            <button class="attach-item" type="button" data-action="camera">
+              <span class="attach-icon"><span class="icon-svg" data-icon="camera"></span></span>
+              <span class="attach-label">拍照</span>
+            </button>
+            <button class="attach-item" type="button" data-action="gallery">
+              <span class="attach-icon"><span class="icon-svg" data-icon="image"></span></span>
+              <span class="attach-label">相册</span>
+            </button>
+            <button class="attach-item" type="button" data-action="file">
+              <span class="attach-icon"><span class="icon-svg" data-icon="file"></span></span>
+              <span class="attach-label">文件</span>
+            </button>
+            <button class="attach-item" type="button" data-action="cmd-new">
+              <span class="attach-icon"><span class="icon-svg" data-icon="sparkles"></span></span>
+              <span class="attach-label">/new</span>
+            </button>
+            <button class="attach-item" type="button" data-action="cmd-stop">
+              <span class="attach-icon"><span class="icon-svg" data-icon="stop"></span></span>
+              <span class="attach-label">/stop</span>
+            </button>
+            <button class="attach-item" type="button" data-action="cmd-status">
+              <span class="attach-icon"><span class="icon-svg" data-icon="info"></span></span>
+              <span class="attach-label">/status</span>
+            </button>
+            <button class="attach-item" type="button" data-action="open-model">
+              <span class="attach-icon"><span class="icon-svg" data-icon="cpu"></span></span>
+              <span class="attach-label">/model</span>
+            </button>
+          </div>
+          <!-- Hidden file pickers -->
+          <input id="input-camera" type="file" accept="image/*" capture="environment" hidden />
+          <input id="input-gallery" type="file" accept="image/*" multiple hidden />
+          <input id="input-file" type="file" multiple hidden />
+        </div>
+
+        <!-- Sticker drawer (T2.6) -->
+        <div id="drawer-sticker" class="drawer drawer-sticker" hidden>
+          <div id="sticker-tabs" class="sticker-tabs"></div>
+          <div id="sticker-grid" class="sticker-grid"></div>
+        </div>
+      </footer>
+    </section>
+
+    <!-- Device Management view (T2.2) -->
+    <section id="view-devices" class="view view-devices" aria-label="设备管理">
+      <header class="topbar">
+        <button id="btn-devices-back" class="icon-btn" type="button" aria-label="返回">
+          <span class="icon-svg" data-icon="back"></span>
+        </button>
+        <div class="topbar-center">
+          <h1 class="topbar-title">设备与连接</h1>
+        </div>
+        <button id="btn-devices-refresh" class="icon-btn" type="button" aria-label="刷新设备列表" title="刷新">
+          <span class="icon-svg" data-icon="refresh"></span>
+        </button>
+      </header>
+
+      <div id="devices-conn-bar" class="conn-banner is-offline" hidden>
+        <span>当前离线 · 显示本地缓存</span>
+      </div>
+
+      <main class="devices-scroll">
+        <div class="card section-card">
+          <div class="section-head">
+            <h2>当前连接</h2>
+            <span id="me-auth-badge" class="tag">Cookie</span>
+          </div>
+          <div class="info-list">
+            <div class="info-row">
+              <span class="muted-text">当前身份</span>
+              <span id="me-principal-name">—</span>
+            </div>
+            <div class="info-row">
+              <span class="muted-text">当前设备</span>
+              <span id="me-device-name">—</span>
+            </div>
+            <div class="info-row">
+              <span class="muted-text">服务器</span>
+              <span id="me-server-url" class="text-mono-sm">—</span>
+            </div>
+            <div class="info-row">
+              <span class="muted-text">语音转写 (STT)</span>
+              <span id="me-stt-status">—</span>
+            </div>
+          </div>
+          <div class="section-actions">
+            <button id="btn-gen-pair-code" class="btn btn-secondary btn-sm" type="button">生成新设备配对码</button>
+            <button id="btn-logout" class="btn btn-danger-outline btn-sm" type="button">退出当前设备</button>
+          </div>
+          <div id="new-pair-box" class="new-pair-box" hidden>
+            <div class="new-pair-code" id="new-pair-code"></div>
+            <div class="new-pair-uri text-mono-sm" id="new-pair-uri"></div>
+            <div class="section-actions">
+              <button id="btn-copy-pair-code" class="btn btn-secondary btn-sm" type="button">复制配对码</button>
+              <button id="btn-copy-pair-uri" class="btn btn-secondary btn-sm" type="button">复制 URI</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card section-card">
+          <div class="section-head">
+            <h2>外观主题</h2>
+            <span id="theme-active-badge" class="tag">跟随系统</span>
+          </div>
+          <div id="theme-picker-grid" class="theme-picker-grid" role="radiogroup" aria-label="外观主题"></div>
+        </div>
+
+        <div class="card section-card">
+          <div class="section-head">
+            <h2>本地存储与缓存</h2>
+            <span id="cache-usage-badge" class="tag tag-muted">计算中…</span>
+          </div>
+          <div class="info-list">
+            <div class="info-row">
+              <span class="muted-text">媒体缓存（贴纸/图片/语音）</span>
+              <span id="cache-usage-text" class="text-mono-sm">—</span>
+            </div>
+            <div id="cache-outbox-row" class="info-row" hidden>
+              <span class="muted-text">待重发队列</span>
+              <span id="cache-outbox-count" class="tag tag-danger">0 条</span>
+            </div>
+          </div>
+          <div class="section-actions">
+            <button id="btn-clear-cache" class="btn btn-secondary btn-sm" type="button">清理缓存</button>
+          </div>
+        </div>
+
+        <div id="native-keepalive-card" class="card section-card" hidden>
+          <div class="section-head">
+            <h2>后台通知与保活</h2>
+            <span id="native-battery-badge" class="tag tag-muted">待检查</span>
+          </div>
+          <p class="muted-text" style="margin: 0 0 10px;">
+            保持前台服务长连接，确保锁屏和切后台时及时弹出新消息通知。
+          </p>
+          <div class="section-actions">
+            <button id="btn-native-notif-perm" class="btn btn-secondary btn-sm" type="button">通知权限</button>
+            <button id="btn-native-channel-settings" class="btn btn-secondary btn-sm" type="button">锁屏/横幅设置</button>
+            <button id="btn-native-battery" class="btn btn-primary btn-sm" type="button">忽略电池优化</button>
+            <button id="btn-native-fgs-restart" class="btn btn-secondary btn-sm" type="button">重连后台服务</button>
+            <button id="btn-native-test-notif" class="btn btn-secondary btn-sm" type="button">发送测试通知</button>
+          </div>
+          <pre id="native-diag-box" class="native-diag-box" hidden></pre>
+        </div>
+
+        <div class="card section-card">
+          <div class="section-head">
+            <h2>Agent 好友位管理</h2>
+            <button id="btn-open-create-agent" class="btn btn-primary btn-sm" type="button">新建 Agent 好友</button>
+          </div>
+          <p class="muted-text" style="margin: 0;">
+            一键创建新好友位并获取一次性接入 Token（可直连 DeepSeek / Codex / Claude / 自建脚本）。
+          </p>
+          <ul id="agents-summary-list" class="agents-summary-list" role="list"></ul>
+        </div>
+
+        <div class="section-label">已配对设备</div>
+        <ul id="devices-list" class="devices-list" role="list"></ul>
+      </main>
+    </section>
+
+    <!-- Recording overlay (T2.5) -->
+    <div id="record-overlay" class="record-overlay" hidden>
+      <div class="record-card" id="record-card">
+        <div class="record-pulse" aria-hidden="true">
+          <span class="icon-svg" data-icon="mic"></span>
+        </div>
+        <div id="record-timer" class="record-timer">00:00</div>
+        <div id="record-hint" class="record-hint">松开发送 · 上滑取消</div>
+      </div>
+    </div>
+
+    <!-- Image Lightbox (T2.4) -->
+    <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="图片预览">
+      <div class="lightbox-topbar">
+        <span id="lightbox-name" class="lightbox-name"></span>
+        <div class="lightbox-actions">
+          <a id="lightbox-download" class="icon-btn icon-btn-light" download aria-label="下载图片" title="下载">
+            <span class="icon-svg" data-icon="download"></span>
+          </a>
+          <button id="btn-lightbox-close" class="icon-btn icon-btn-light" type="button" aria-label="关闭预览">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+      </div>
+      <div id="lightbox-stage" class="lightbox-stage">
+        <img id="lightbox-img" alt="图片预览" />
+      </div>
+    </div>
+
+    <!-- /model switcher bottom sheet (T6.1) -->
+    <div id="model-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="切换模型">
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title">切换模型（/model）</h2>
+          <button id="btn-model-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+        <div class="sheet-body">
+          <div class="model-status-row">
+            <span class="muted-text">当前状态</span>
+            <span id="model-current-label" class="tag">未知</span>
+          </div>
+          <div id="model-presets" class="model-presets"></div>
+          <form id="model-custom-form" class="model-custom-form">
+            <input
+              id="model-custom-input"
+              class="input"
+              type="text"
+              placeholder="手动输入模型名…"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button class="btn btn-primary btn-sm" type="submit">切换</button>
+          </form>
+          <button id="btn-model-query" class="btn btn-secondary btn-sm btn-block" type="button">
+            发送 /model 查询当前模型
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Message long-press / context action menu (T6.2) -->
+    <div id="msg-menu" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="消息操作">
+      <div class="sheet-panel sheet-panel-compact">
+        <div id="msg-menu-preview" class="menu-preview"></div>
+        <div class="menu-list">
+          <button id="btn-menu-copy" class="menu-item" type="button">
+            <span class="icon-svg" data-icon="copy"></span>
+            <span>复制文字</span>
+          </button>
+          <button id="btn-menu-reply" class="menu-item" type="button">
+            <span class="icon-svg" data-icon="reply"></span>
+            <span>引用回复</span>
+          </button>
+          <button id="btn-menu-forward" class="menu-item" type="button">
+            <span class="icon-svg" data-icon="forward"></span>
+            <span>转发到房间</span>
+          </button>
+          <button id="btn-menu-retract" class="menu-item is-danger" type="button">
+            <span class="icon-svg" data-icon="undo"></span>
+            <span>撤回消息</span>
+          </button>
+        </div>
+        <button id="btn-menu-cancel" class="btn btn-secondary btn-block menu-cancel" type="button">取消</button>
+      </div>
+    </div>
+
+    <!-- Forward destination room picker (T6.2) -->
+    <div id="forward-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="选择转发房间">
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title">转发到会话</h2>
+          <button id="btn-forward-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+        <div id="forward-rooms-list" class="forward-rooms-list"></div>
+      </div>
+    </div>
+
+    <!-- Create Group sheet (T6.5) -->
+    <div id="create-group-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="新建群聊">
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title">新建群聊</h2>
+          <button id="btn-create-group-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+        <form id="create-group-form" class="sheet-body sheet-form">
+          <label class="field">
+            <span class="field-label">群名称</span>
+            <input id="create-group-name" class="input" type="text" maxlength="64" placeholder="例如：吹水茶话会" required />
+          </label>
+          <div class="field">
+            <span class="field-label">触发模式</span>
+            <div class="segmented-toggle" role="radiogroup" aria-label="群触发模式">
+              <label class="seg-option">
+                <input type="radio" name="create-group-mode" value="mention_only" checked />
+                <span>工作群 · 仅 @ 触发</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="create-group-mode" value="free_chat" />
+                <span>吹水群 · 自由聊</span>
+              </label>
+            </div>
+          </div>
+          <label class="field">
+            <span class="field-label">Agent 互答上限（轮，默认 5）</span>
+            <input id="create-group-max-hops" class="input" type="number" min="1" max="20" value="5" />
+          </label>
+          <div class="field">
+            <span class="field-label">邀请成员</span>
+            <div id="create-group-members" class="member-check-list"></div>
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">创建群聊</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Group Settings sheet (T6.5) -->
+    <div id="group-settings-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="群设置">
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title">群设置</h2>
+          <button id="btn-group-settings-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+        <div class="sheet-body sheet-form">
+          <form id="group-settings-form" class="sheet-form">
+            <label class="field">
+              <span class="field-label">群名称</span>
+              <input id="group-settings-name" class="input" type="text" maxlength="64" required />
+            </label>
+            <div class="field">
+              <span class="field-label">触发模式</span>
+              <div class="segmented-toggle" role="radiogroup" aria-label="群触发模式">
+                <label class="seg-option">
+                  <input type="radio" name="group-settings-mode" value="mention_only" />
+                  <span>工作群 · 仅 @</span>
+                </label>
+                <label class="seg-option">
+                  <input type="radio" name="group-settings-mode" value="free_chat" />
+                  <span>吹水群 · 自由聊</span>
+                </label>
+              </div>
+            </div>
+            <label class="field">
+              <span class="field-label">互答上限（当前已连续 <strong id="group-settings-hop-count">0</strong> 轮）</span>
+              <input id="group-settings-max-hops" class="input" type="number" min="1" max="20" value="5" />
+            </label>
+            <button class="btn btn-primary btn-sm btn-block" type="submit">保存群设置</button>
+          </form>
+          <div class="field">
+            <span class="field-label">当前群成员</span>
+            <ul id="group-settings-members" class="group-members-list" role="list"></ul>
+          </div>
+          <div id="group-settings-add-wrap" class="field" hidden>
+            <span class="field-label">添加新成员</span>
+            <ul id="group-settings-add-list" class="group-members-list" role="list"></ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Create Agent Friend sheet (T6.4) -->
+    <div id="create-agent-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="新建 Agent 好友">
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title">新建 Agent 好友</h2>
+          <button id="btn-create-agent-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+        <div class="sheet-body sheet-form">
+          <form id="create-agent-form" class="sheet-form">
+            <label class="field">
+              <span class="field-label">唯一 ID（小写字母/数字/_/-）</span>
+              <input id="create-agent-id" class="input input-mono" style="text-transform: none;" type="text" placeholder="例如：deepseek_fish" pattern="[a-z0-9][a-z0-9_-]{0,63}" autocapitalize="none" spellcheck="false" required />
+            </label>
+            <label class="field">
+              <span class="field-label">好友昵称</span>
+              <input id="create-agent-name" class="input" type="text" maxlength="32" placeholder="例如：小助手" required />
+            </label>
+            <label class="field">
+              <span class="field-label">头像 Emoji（可选）</span>
+              <input id="create-agent-emoji" class="input" type="text" maxlength="8" placeholder="例如：🐟" />
+            </label>
+            <label class="field">
+              <span class="field-label">简介（可选）</span>
+              <input id="create-agent-desc" class="input" type="text" maxlength="120" placeholder="例如：DeepSeek 吹水搭档" />
+            </label>
+            <p id="create-agent-error" class="form-error" hidden></p>
+            <button id="btn-create-agent-submit" class="btn btn-primary btn-block" type="submit">创建并签发 Token</button>
+          </form>
+          <div id="create-agent-result" class="new-pair-box" hidden>
+            <div class="field-label" style="color: var(--warning);">Token 仅展示这一次，请立即复制保存：</div>
+            <div id="create-agent-token" class="agent-token-box"></div>
+            <pre id="create-agent-summary" class="native-diag-box"></pre>
+            <div class="section-actions">
+              <button id="btn-copy-agent-token" class="btn btn-primary btn-sm" type="button">复制 Token</button>
+              <button id="btn-copy-agent-summary" class="btn btn-secondary btn-sm" type="button">复制接入摘要</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

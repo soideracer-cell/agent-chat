@@ -1,0 +1,53 @@
+{
+  "host": "127.0.0.1",
+  "port": 8780,
+  "data_dir": "data",
+  "web_dir": "web",
+  "max_upload_bytes": 52428800,
+  "stickers": {},
+  "sticker_roots": [],
+  "themes_dir": null,
+  "stt": {
+    "enabled": false,
+    "backend": "none",
+    "model": null,
+    "language": "auto",
+    "device": "auto",
+    "compute_type": "int8",
+    "python_path": null,
+    "tool_path": null,
+    "command": [],
+    "timeout_seconds": 120.0,
+    "worker_mode": false,
+    "idle_unload_seconds": 600.0,
+    "worker_command": []
+  },
+  "allowed_origins": [
+    "http://localhost"
+  ],
+  "agents": [
+    {
+      "id": "my_agent",
+      "display_name": "My Agent",
+      "enabled": false,
+      "meta": {
+        "adapter": "agy_bridge",
+        "models": []
+      },
+      "bridge": {
+        "server_url": "http://127.0.0.1:8780",
+        "workspace_dir": "C:/path/to/your/workspace",
+        "agy_bin": "agy.exe",
+        "token_env": "AGENTCHAT_AGENT_TOKEN",
+        "sessions_dir": "data/agy_sessions",
+        "cache_dir": "data/agy_cache",
+        "mcp_enabled": true,
+        "skip_permissions": false,
+        "wait_for_stt": false,
+        "stt_wait_seconds": 45.0,
+        "allowed_sticker_packs": [],
+        "extra_dirs": []
+      }
+    }
+  ]
+}

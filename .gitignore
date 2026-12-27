@@ -1,0 +1,48 @@
+# Runtime data & secrets
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.token
+*.secret
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+tokens.json
+*.log
+*.log.*
+
+# Local personal development notes & device logs (kept locally, excluded from public repo)
+PROGRESS.md
+docs/M4_DEVICE_BUGS.md
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Node / Capacitor / Android build outputs
+node_modules/
+mobile/node_modules/
+mobile/www/
+mobile/android/app/src/main/assets/public/
+mobile/android/app/build/
+mobile/android/app/google-services.json
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

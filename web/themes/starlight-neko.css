@@ -1,0 +1,325 @@
+/* Built-in explicit Light / Dark overrides & Starlight Neko (星光猫娘紫粉) theme pack.
+ * Pure CSS gradients + ultra-light inline SVG four-point star pattern (zero external images).
+ * Designed for crisp high-contrast readability on mobile screens.
+ */
+
+/* Explicit Light override (ignores OS dark mode when chosen) */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f4f6fa;
+  --surface: #ffffff;
+  --surface-alt: #eef1f6;
+  --surface-elevated: #ffffff;
+  --fg: #171a21;
+  --fg-secondary: #4e5666;
+  --muted: #7c8698;
+  --border: #e3e7ef;
+  --divider: #eceff5;
+
+  --accent: #3b6ef6;
+  --accent-hover: #2f5ee0;
+  --accent-soft: rgba(59, 110, 246, 0.12);
+  --accent-fg: #ffffff;
+
+  --bubble-self: #3b6ef6;
+  --bubble-self-bg: #3b6ef6;
+  --bubble-self-fg: #ffffff;
+  --bubble-self-muted: rgba(255, 255, 255, 0.78);
+  --bubble-peer: #ffffff;
+  --bubble-peer-fg: #171a21;
+  --bubble-peer-border: #e5e8f0;
+
+  --notice-bg: rgba(120, 130, 150, 0.14);
+  --notice-fg: #596273;
+
+  --danger: #e5484d;
+  --danger-soft: rgba(229, 72, 77, 0.12);
+  --success: #16a34a;
+  --warning: #d97706;
+
+  --code-bg: #eef1f6;
+  --code-fg: #1e293b;
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.18);
+
+  --shadow-sm: 0 1px 3px rgba(16, 24, 40, 0.06);
+  --shadow-md: 0 8px 24px rgba(16, 24, 40, 0.12);
+}
+
+/* Explicit Dark override (ignores OS light mode when chosen) */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0e1116;
+  --surface: #161b23;
+  --surface-alt: #1f2530;
+  --surface-elevated: #1b212c;
+  --fg: #eef1f6;
+  --fg-secondary: #bcc5d3;
+  --muted: #8490a3;
+  --border: #252c38;
+  --divider: #1f2530;
+
+  --accent: #5b8cff;
+  --accent-hover: #719cff;
+  --accent-soft: rgba(91, 140, 255, 0.18);
+  --accent-fg: #0b1020;
+
+  --bubble-self: #2d5be3;
+  --bubble-self-bg: #2d5be3;
+  --bubble-self-fg: #f8faff;
+  --bubble-self-muted: rgba(240, 245, 255, 0.76);
+  --bubble-peer: #1b212b;
+  --bubble-peer-fg: #eef1f6;
+  --bubble-peer-border: #28303d;
+
+  --notice-bg: rgba(148, 163, 184, 0.14);
+  --notice-fg: #a2aec0;
+
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.16);
+  --success: #22c55e;
+  --warning: #fbbf24;
+
+  --code-bg: #11161f;
+  --code-fg: #e2e8f0;
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.28);
+
+  --shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+/* =========================================================================
+ * Starlight Neko · Night (星光猫娘 · 星夜紫粉)
+ * Deep starry blue-violet canvas, lavender-pink gradients, four-point stars
+ * ========================================================================= */
+:root[data-theme="starlight-neko"] {
+  color-scheme: dark;
+
+  --bg: #141026;
+  --surface: #1b1433;
+  --surface-alt: #251d44;
+  --surface-elevated: #21193d;
+  --fg: #f5f0ff;
+  --fg-secondary: #d3c6ee;
+  --muted: #a696c9;
+  --border: #34295c;
+  --divider: #261d46;
+
+  --accent: #c084fc;
+  --accent-hover: #d3a6ff;
+  --accent-soft: rgba(192, 132, 252, 0.2);
+  --accent-pink: #f472b6;
+  --accent-gold: #fcd34d;
+  --accent-fg: #1b102d;
+
+  --bubble-self: #7c4dff;
+  --bubble-self-bg: linear-gradient(135deg, #6b46f5 0%, #a849b8 60%, #c84e9e 100%);
+  --bubble-self-fg: #ffffff;
+  --bubble-self-muted: rgba(255, 240, 252, 0.85);
+  --bubble-peer: #221a40;
+  --bubble-peer-fg: #f5f0ff;
+  --bubble-peer-border: rgba(196, 160, 255, 0.28);
+
+  --notice-bg: rgba(192, 132, 252, 0.16);
+  --notice-fg: #dcc9ff;
+
+  --danger: #fb7185;
+  --danger-soft: rgba(251, 113, 133, 0.18);
+  --success: #4ade80;
+  --warning: #fcd34d;
+
+  --code-bg: #110d22;
+  --code-fg: #ede4ff;
+  --bubble-self-code-bg: rgba(16, 10, 34, 0.36);
+
+  --status-pill-bg: rgba(192, 132, 252, 0.16);
+  --status-pill-border: rgba(244, 114, 182, 0.32);
+  --status-pill-fg: #f2e4ff;
+
+  --shadow-sm: 0 2px 8px rgba(10, 6, 28, 0.36);
+  --shadow-md: 0 12px 32px rgba(8, 4, 24, 0.56);
+}
+
+:root[data-theme="starlight-neko"] .view-chat .chat-scroll,
+:root[data-theme="starlight-neko"] .pair-scroll,
+:root[data-theme="starlight-neko"] .devices-scroll {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse 80% 45% at 15% 6%, rgba(168, 85, 247, 0.18), transparent 60%),
+    radial-gradient(ellipse 70% 40% at 88% 18%, rgba(244, 114, 182, 0.14), transparent 58%),
+    radial-gradient(ellipse 90% 50% at 50% 96%, rgba(99, 102, 241, 0.16), transparent 62%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cpath d='M22 14l1.6 4.4L28 20l-4.4 1.6L22 26l-1.6-4.4L16 20l4.4-1.6z' fill='%23e9d5ff' fill-opacity='0.22'/%3E%3Cpath d='M94 56l1.2 3.3 3.3 1.2-3.3 1.2-1.2 3.3-1.2-3.3-3.3-1.2 3.3-1.2z' fill='%23fbcfe8' fill-opacity='0.2'/%3E%3Ccircle cx='64' cy='28' r='1.1' fill='%23fde68a' fill-opacity='0.26'/%3E%3Ccircle cx='34' cy='86' r='1' fill='%23ddd6fe' fill-opacity='0.2'/%3E%3Cpath d='M78 96l1 2.6 2.6 1-2.6 1-1 2.6-1-2.6-2.6-1 2.6-1z' fill='%23c4b5fd' fill-opacity='0.18'/%3E%3C/svg%3E");
+  background-size: 100% 100%, 100% 100%, 100% 100%, 120px 120px;
+}
+
+:root[data-theme="starlight-neko"] .topbar {
+  background: linear-gradient(180deg, rgba(35, 25, 66, 0.96), rgba(27, 20, 51, 0.96));
+  border-bottom: 1px solid rgba(216, 180, 254, 0.24);
+  box-shadow: 0 1px 14px rgba(168, 85, 247, 0.14);
+}
+
+:root[data-theme="starlight-neko"] .rooms-scroll {
+  background-color: #18122d;
+  background-image:
+    radial-gradient(ellipse 90% 35% at 85% 0%, rgba(244, 114, 182, 0.12), transparent 60%),
+    radial-gradient(ellipse 70% 35% at 10% 100%, rgba(124, 77, 255, 0.12), transparent 60%);
+}
+
+:root[data-theme="starlight-neko"] .composer-wrap {
+  background: #1b1433;
+  border-top: 1px solid rgba(216, 180, 254, 0.22);
+}
+
+:root[data-theme="starlight-neko"] .msg-row.is-self .msg-bubble {
+  background: var(--bubble-self-bg);
+  border: 1px solid rgba(255, 224, 248, 0.22);
+}
+
+:root[data-theme="starlight-neko"] .msg-row.is-peer .msg-bubble {
+  box-shadow: 0 2px 10px rgba(12, 7, 34, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+:root[data-theme="starlight-neko"] .brand-mark,
+:root[data-theme="starlight-neko"] .avatar,
+:root[data-theme="starlight-neko"] .send-btn,
+:root[data-theme="starlight-neko"] .btn-primary {
+  background: linear-gradient(135deg, #7c4dff 0%, #c04db4 100%);
+  color: #ffffff;
+}
+
+:root[data-theme="starlight-neko"] .brand-dot {
+  color: #f9a8d4;
+  text-shadow: 0 0 8px rgba(244, 114, 182, 0.6);
+}
+
+:root[data-theme="starlight-neko"] .md-body a {
+  color: #d8b4fe;
+}
+
+:root[data-theme="starlight-neko"] .msg-row.is-self .md-body a {
+  color: #fef08a;
+}
+
+:root[data-theme="starlight-neko"] .search-hl {
+  background: rgba(252, 211, 77, 0.32);
+  color: #fef9c3;
+}
+
+:root[data-theme="starlight-neko"] .msg-row.is-highlighted .msg-bubble,
+:root[data-theme="starlight-neko"] .msg-row.is-highlighted .msg-sticker-wrap {
+  animation: reply-flash-neko 1.4s ease;
+}
+
+@keyframes reply-flash-neko {
+  0% { box-shadow: 0 0 0 0 rgba(244, 114, 182, 0.65); }
+  30% { box-shadow: 0 0 0 6px rgba(192, 132, 252, 0.32); }
+  100% { box-shadow: 0 0 0 0 rgba(192, 132, 252, 0); }
+}
+
+:root[data-theme="starlight-neko"] .md-table thead th {
+  background: rgba(168, 85, 247, 0.16);
+  color: #f5f0ff;
+}
+
+:root[data-theme="starlight-neko"] .msg-row.is-peer .md-table th,
+:root[data-theme="starlight-neko"] .msg-row.is-peer .md-table td {
+  border-color: rgba(196, 160, 255, 0.22);
+}
+
+:root[data-theme="starlight-neko"] .msg-row.is-peer .md-code-block {
+  border-color: rgba(196, 160, 255, 0.24);
+}
+
+/* =========================================================================
+ * Starlight Neko · Mist Light (星光猫娘 · 星雾紫粉)
+ * Soft dreamy lavender-blush daylight variant with crisp deep plum text
+ * ========================================================================= */
+:root[data-theme="starlight-neko-light"] {
+  color-scheme: light;
+
+  --bg: #f6f0fb;
+  --surface: #fdfaff;
+  --surface-alt: #efe5fa;
+  --surface-elevated: #ffffff;
+  --fg: #24193d;
+  --fg-secondary: #4c3b70;
+  --muted: #6f5d96;
+  --border: #e1d2f3;
+  --divider: #ebe0f7;
+
+  --accent: #7c4dff;
+  --accent-hover: #6a3be8;
+  --accent-soft: rgba(124, 77, 255, 0.12);
+  --accent-pink: #d946a8;
+  --accent-gold: #d97706;
+  --accent-fg: #ffffff;
+
+  --bubble-self: #7c4dff;
+  --bubble-self-bg: linear-gradient(135deg, #6d47e8 0%, #a849b8 62%, #c94ea0 100%);
+  --bubble-self-fg: #ffffff;
+  --bubble-self-muted: rgba(255, 245, 253, 0.86);
+  --bubble-peer: #ffffff;
+  --bubble-peer-fg: #24193d;
+  --bubble-peer-border: #e0cef4;
+
+  --notice-bg: rgba(124, 77, 255, 0.1);
+  --notice-fg: #5b458a;
+
+  --danger: #d93860;
+  --danger-soft: rgba(217, 56, 96, 0.11);
+  --success: #15803d;
+  --warning: #b45309;
+
+  --code-bg: #f1eafb;
+  --code-fg: #2a1d47;
+  --bubble-self-code-bg: rgba(20, 10, 44, 0.22);
+
+  --status-pill-bg: rgba(124, 77, 255, 0.1);
+  --status-pill-border: rgba(201, 78, 160, 0.26);
+  --status-pill-fg: #5c329c;
+
+  --shadow-sm: 0 1px 4px rgba(84, 48, 138, 0.08);
+  --shadow-md: 0 8px 24px rgba(84, 48, 138, 0.14);
+}
+
+:root[data-theme="starlight-neko-light"] .view-chat .chat-scroll,
+:root[data-theme="starlight-neko-light"] .pair-scroll,
+:root[data-theme="starlight-neko-light"] .devices-scroll {
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse 85% 40% at 12% 4%, rgba(196, 160, 255, 0.24), transparent 62%),
+    radial-gradient(ellipse 75% 38% at 90% 16%, rgba(249, 168, 212, 0.2), transparent 58%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cpath d='M22 14l1.6 4.4L28 20l-4.4 1.6L22 26l-1.6-4.4L16 20l4.4-1.6z' fill='%238b5cf6' fill-opacity='0.14'/%3E%3Cpath d='M94 56l1.2 3.3 3.3 1.2-3.3 1.2-1.2 3.3-1.2-3.3-3.3-1.2 3.3-1.2z' fill='%23ec4899' fill-opacity='0.13'/%3E%3Ccircle cx='64' cy='28' r='1.1' fill='%23d97706' fill-opacity='0.14'/%3E%3Cpath d='M78 96l1 2.6 2.6 1-2.6 1-1 2.6-1-2.6-2.6-1 2.6-1z' fill='%237c3aed' fill-opacity='0.12'/%3E%3C/svg%3E");
+  background-size: 100% 100%, 100% 100%, 120px 120px;
+}
+
+:root[data-theme="starlight-neko-light"] .topbar {
+  background: linear-gradient(180deg, #ffffff 0%, #faf3ff 100%);
+  border-bottom: 1px solid #e3d1f5;
+}
+
+:root[data-theme="starlight-neko-light"] .msg-row.is-self .msg-bubble {
+  background: var(--bubble-self-bg);
+}
+
+:root[data-theme="starlight-neko-light"] .brand-mark,
+:root[data-theme="starlight-neko-light"] .avatar,
+:root[data-theme="starlight-neko-light"] .send-btn,
+:root[data-theme="starlight-neko-light"] .btn-primary {
+  background: linear-gradient(135deg, #6d47e8 0%, #c94ea0 100%);
+  color: #ffffff;
+}
+
+:root[data-theme="starlight-neko-light"] .brand-dot {
+  color: #c94ea0;
+}
+
+:root[data-theme="starlight-neko-light"] .search-hl {
+  background: rgba(250, 204, 21, 0.44);
+  color: #24193d;
+}
+
+:root[data-theme="starlight-neko-light"] .md-table thead th {
+  background: #f0e6fb;
+}
