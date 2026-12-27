@@ -329,6 +329,7 @@ def create_app(
         ws_hub,
         stt_queue=stt_queue,
         reminder_scheduler=reminder_scheduler,
+        job_manager=job_manager,
     )
 
     app = web.Application(
@@ -382,6 +383,13 @@ def create_app(
     app.router.add_get("/api/reminders", api["list_reminders"])
     app.router.add_post("/api/reminders", api["create_reminder"])
     app.router.add_delete("/api/reminders/{id}", api["cancel_reminder"])
+
+    # Proactive DM-only agent knock (quiet hours + rate limits)
+    app.router.add_post("/api/agents/self/knock", api["agent_knock"])
+
+    # Owner read-only + cancel view for active background jobs (never exposes create/exec/logs)
+    app.router.add_get("/api/jobs", api["owner_list_jobs"])
+    app.router.add_post("/api/jobs/{job_id}/cancel", api["owner_cancel_job"])
 
     # Session handoffs (/new tickets)
     app.router.add_get("/api/handoffs", api["list_handoffs"])

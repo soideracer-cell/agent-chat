@@ -22,7 +22,7 @@ from .auth import (
     serialize_device,
     set_session_cookie,
 )
-from .config import AppConfig
+from .config import AppConfig, is_in_quiet_hours
 from .db import Database, is_room_member, now_ms, room_members
 from .reminders import ReminderScheduler, serialize_reminder
 from .status import (
@@ -371,6 +371,7 @@ def create_api_handlers(
     ws_hub: WsHub,
     stt_queue: Any = None,
     reminder_scheduler: ReminderScheduler | None = None,
+    job_manager: Any = None,
 ) -> dict[str, Any]:
     """Return a mapping of REST route handler callables bound to app dependencies."""
 
@@ -1316,6 +1317,141 @@ def create_api_handlers(
         theme_id = request.match_info.get("id", "")
         return serve_external_theme_css(config, theme_id)
 
+    async def handle_agent_knock(request: web.Request) -> web.Response:
+        """Proactive DM-only agent knock endpoint with quiet hours and rate limits."""
+        auth = _require_agent_bearer(request)
+        if not config.knock.enabled:
+            return web.json_response({"error": "knock_disabled", "sent": False}, status=403)
+
+        body = await _read_json_object(request)
+        raw_parts = body.get("parts")
+        if raw_parts is None and isinstance(body.get("text"), str) and body["text"].strip():
+            raw_parts = [{"type": "text", "text": body["text"].strip()}]
+        try:
+            parts, asset_ids = _validate_and_normalize_parts(
+                raw_parts,
+                db=db,
+                config=config,
+                auth=auth,
+            )
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        # Quiet hours: defer silently without persisting or notifying.
+        if is_in_quiet_hours(config.knock.quiet_hours_start, config.knock.quiet_hours_end):
+            return web.json_response(
+                {
+                    "sent": False,
+                    "deferred": True,
+                    "reason": "quiet_hours",
+                    "quiet_hours": {
+                        "start": config.knock.quiet_hours_start,
+                        "end": config.knock.quiet_hours_end,
+                    },
+                },
+                status=202,
+            )
+
+        # Persistent per-agent rate limits using `knock_` client_msg_id prefix.
+        ts = now_ms()
+        hour_count = db.count_agent_knocks_since(auth.principal_id, ts - 3_600_000)
+        if hour_count >= config.knock.max_per_hour:
+            return web.json_response(
+                {
+                    "error": "rate_limited",
+                    "sent": False,
+                    "scope": "hour",
+                    "limit": config.knock.max_per_hour,
+                    "count": hour_count,
+                },
+                status=429,
+            )
+        day_count = db.count_agent_knocks_since(auth.principal_id, ts - 86_400_000)
+        if day_count >= config.knock.max_per_day:
+            return web.json_response(
+                {
+                    "error": "rate_limited",
+                    "sent": False,
+                    "scope": "day",
+                    "limit": config.knock.max_per_day,
+                    "count": day_count,
+                },
+                status=429,
+            )
+
+        raw_cid = body.get("client_msg_id")
+        if raw_cid is not None:
+            if not isinstance(raw_cid, str) or not raw_cid.strip() or len(raw_cid.strip()) > 100:
+                return web.json_response({"error": "invalid_client_msg_id"}, status=400)
+            cleaned_cid = raw_cid.strip()
+            client_msg_id = cleaned_cid if cleaned_cid.startswith("knock_") else f"knock_{cleaned_cid}"
+        else:
+            import secrets as _secrets
+
+            client_msg_id = f"knock_{_secrets.token_hex(8)}"
+
+        # Strictly route to the 1v1 DM room with owner (never allow group room injection).
+        dm_row, _ = db.ensure_dm_room("owner", auth.principal_id, peer_id=auth.principal_id)
+        room_id = str(dm_row["id"])
+        outcome = db.insert_message_with_dispatch(
+            room_id=room_id,
+            sender_id=auth.principal_id,
+            sender_kind="agent",
+            parts=parts,
+            client_msg_id=client_msg_id,
+            asset_ids=asset_ids,
+            mentioned_targets=[],
+            command_name=None,
+        )
+        msg_row = outcome["row"]
+        created = bool(outcome["created"])
+        msg_dict = serialize_message(msg_row)
+        if created:
+            await ws_hub.broadcast_message_created(
+                dm_row,
+                msg_dict,
+                reply_preview=None,
+                command=None,
+                dispatch_targets=[],
+                member_ids=outcome.get("member_ids") or db.get_room_member_ids(room_id),
+                source="knock",
+            )
+            if stt_queue is not None and any(p.get("type") == "voice" and p.get("stt_status") == "pending" for p in parts):
+                stt_queue.enqueue(str(msg_row["id"]))
+        return web.json_response(
+            {"sent": True, "room_id": room_id, "message": msg_dict, "deduplicated": not created},
+            status=201 if created else 200,
+        )
+
+    async def handle_owner_list_jobs(request: web.Request) -> web.Response:
+        """Read-only redacted job listing strictly for owner mobile UI."""
+        require_owner(request)
+        if not config.jobs.enabled or job_manager is None:
+            return web.json_response({"jobs": [], "enabled": False})
+        state_filter = request.query.get("state", "active").strip().lower()
+        if state_filter not in {"active", "all"}:
+            return web.json_response({"error": "invalid_state"}, status=400)
+        limit_raw = request.query.get("limit", "20")
+        try:
+            limit = int(limit_raw)
+        except ValueError:
+            return web.json_response({"error": "invalid_limit"}, status=400)
+        items = await job_manager.list_all_jobs(active_only=(state_filter == "active"), limit=limit)
+        return web.json_response({"jobs": items, "enabled": True})
+
+    async def handle_owner_cancel_job(request: web.Request) -> web.Response:
+        """Cancel an existing background job strictly for owner mobile UI (no exec capability)."""
+        require_owner(request)
+        if not config.jobs.enabled or job_manager is None:
+            return web.json_response({"error": "jobs_disabled"}, status=403)
+        job_id = request.match_info.get("job_id", "")
+        res = await job_manager.cancel_job(job_id, allow_owner=True, public_view=True)
+        if res is None:
+            return web.json_response({"error": "job_not_found"}, status=404)
+        return web.json_response(res)
+
     return {
         "pair": handle_pair,
         "logout": handle_logout,
@@ -1348,6 +1484,9 @@ def create_api_handlers(
         "get_sticker": handle_get_sticker,
         "list_themes": handle_list_themes,
         "get_theme_css": handle_get_theme_css,
+        "agent_knock": handle_agent_knock,
+        "owner_list_jobs": handle_owner_list_jobs,
+        "owner_cancel_job": handle_owner_cancel_job,
     }
 
 

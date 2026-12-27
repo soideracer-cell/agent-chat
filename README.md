@@ -2,7 +2,7 @@
 
 A lightweight, self-hosted, mobile-first private chat app for talking with your local AI agents over a private network (such as Tailscale) — no public cloud, no third-party messaging bots, no account-ban risk.
 
-> **Android APK:** Download the latest prebuilt debug APK from [Releases (`v0.1.1`)](https://github.com/soideracer-cell/agent-chat/releases/tag/v0.1.1).
+> **Android APK:** Download the latest prebuilt debug APK from [Releases (`v0.1.2`)](https://github.com/soideracer-cell/agent-chat/releases/tag/v0.1.2).
 
 ## Screenshots
 

@@ -847,16 +847,75 @@ class JobManager:
         payload["state"] = meta.get("state")
         return payload
 
-    async def cancel_job(self, job_id: str, *, agent_id: str) -> dict[str, Any] | None:
+    def serialize_public_job(self, meta: dict[str, Any]) -> dict[str, Any]:
+        """Redacted job view safe for owner mobile UI over Tailscale (no argv/cwd/env/paths/PIDs)."""
+        state = str(meta.get("state") or "starting")
+        job_id = str(meta["id"])
+        agent_id = str(meta.get("agent_id") or "")
+        prow = self.db.get_principal(agent_id)
+        agent_display_name = str(prow["display_name"]) if prow is not None else agent_id
+        return {
+            "job_id": job_id,
+            "id": job_id,
+            "agent_id": agent_id,
+            "agent_display_name": agent_display_name,
+            "room_id": meta.get("room_id"),
+            "label": meta.get("label") or "",
+            "state": state,
+            "exit_code": meta.get("exit_code"),
+            "elapsed_s": _format_elapsed(meta.get("started_at"), meta.get("finished_at")),
+            "started_at": meta.get("started_at"),
+            "finished_at": meta.get("finished_at"),
+            "finished": state in TERMINAL_STATES,
+            "timed_out": bool(meta.get("timed_out", False)),
+            "timeout_seconds": int(meta.get("timeout_seconds") or 0),
+            "reason": meta.get("reason"),
+        }
+
+    async def list_all_jobs(self, *, active_only: bool = True, limit: int = 20) -> list[dict[str, Any]]:
+        if not self.jobs_dir.is_dir():
+            return []
+        clamped = max(1, min(200, int(limit)))
+        items: list[dict[str, Any]] = []
+        for meta_file in self.jobs_dir.glob("job_*.json"):
+            job_id = meta_file.stem
+            if not is_valid_job_id(job_id):
+                continue
+            meta = _read_json_safe(meta_file)
+            if meta is None:
+                continue
+            meta = await self._reconcile_meta(meta)
+            if active_only and meta.get("state") not in ACTIVE_STATES:
+                continue
+            items.append(meta)
+        items.sort(
+            key=lambda m: (
+                0 if m.get("state") in ACTIVE_STATES else 1,
+                -int(m.get("started_at") or 0),
+            )
+        )
+        return [self.serialize_public_job(m) for m in items[:clamped]]
+
+    async def cancel_job(
+        self,
+        job_id: str,
+        *,
+        agent_id: str | None = None,
+        allow_owner: bool = False,
+        public_view: bool = False,
+    ) -> dict[str, Any] | None:
         meta = self._load_meta(job_id)
         if meta is None:
             return None
-        if str(meta.get("agent_id") or "") != agent_id:
+        if not allow_owner and str(meta.get("agent_id") or "") != agent_id:
             raise PermissionError("forbidden")
+
+        def _fmt(m: dict[str, Any]) -> dict[str, Any]:
+            return self.serialize_public_job(m) if public_view else self._serialize_job(m)
 
         meta = await self._reconcile_meta(meta)
         if meta.get("state") in TERMINAL_STATES:
-            return {"cancelled": False, **self._serialize_job(meta)}
+            return {"cancelled": False, **_fmt(meta)}
 
         runner_pid = meta.get("runner_pid")
         expected_ct = meta.get("runner_create_time")
@@ -869,27 +928,28 @@ class JobManager:
             meta["reason"] = "process exited or pid mismatch before cancel"
             _atomic_write_json(self._meta_path(job_id), meta)
             await self._notify_done(meta)
-            return {"cancelled": False, **self._serialize_job(meta)}
+            return {"cancelled": False, **_fmt(meta)}
 
         assert pid_int is not None
         await asyncio.to_thread(kill_process_tree, pid_int)
         finished_at = now_ms()
+        reason = "cancelled by owner" if allow_owner else "cancelled by agent"
         exit_payload = {
             "exit_code": -1,
             "finished_at": finished_at,
             "state": "cancelled",
             "timed_out": False,
             "log_truncated": bool(meta.get("log_truncated", False)),
-            "reason": "cancelled by agent",
+            "reason": reason,
         }
         _atomic_write_json(self._exit_path(job_id), exit_payload)
         meta["state"] = "cancelled"
         meta["exit_code"] = -1
         meta["finished_at"] = finished_at
-        meta["reason"] = "cancelled by agent"
+        meta["reason"] = reason
         _atomic_write_json(self._meta_path(job_id), meta)
         await self._notify_done(meta)
-        return {"cancelled": True, **self._serialize_job(meta)}
+        return {"cancelled": True, **_fmt(meta)}
 
     def _delete_job_files(self, job_id: str) -> None:
         for path in (

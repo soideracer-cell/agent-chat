@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ DEFAULT_JOBS_MAX_LOG_BYTES = 50 * 1024 * 1024  # 50 MiB
 DEFAULT_JOBS_MAX_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_JOBS_MAX_TAIL_BYTES = 64 * 1024  # 64 KiB
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "host": "127.0.0.1",
@@ -46,6 +49,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "retention_days": 7.0,
         "max_jobs": 200,
         "max_tail_bytes": DEFAULT_JOBS_MAX_TAIL_BYTES,
+    },
+    "knock": {
+        "enabled": True,
+        "quiet_hours_start": "23:00",
+        "quiet_hours_end": "08:00",
+        "max_per_hour": 3,
+        "max_per_day": 10,
     },
     "allowed_origins": [],
     "agents": [],
@@ -87,6 +97,35 @@ class JobsConfig:
 
 
 @dataclass(frozen=True)
+class KnockConfig:
+    enabled: bool = True
+    quiet_hours_start: str = "23:00"
+    quiet_hours_end: str = "08:00"
+    max_per_hour: int = 3
+    max_per_day: int = 10
+
+
+def _parse_hhmm_minutes(raw: str) -> int:
+    match = _HHMM_RE.fullmatch(raw.strip())
+    if not match:
+        raise ValueError(f"Invalid HH:MM time string: {raw!r}")
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def is_in_quiet_hours(start_hhmm: str, end_hhmm: str, *, now_dt: datetime | None = None) -> bool:
+    """Return True if local time falls within [start_hhmm, end_hhmm) (supports midnight wrap)."""
+    start_m = _parse_hhmm_minutes(start_hhmm)
+    end_m = _parse_hhmm_minutes(end_hhmm)
+    if start_m == end_m:
+        return False
+    dt = now_dt if now_dt is not None else datetime.now().astimezone()
+    cur_m = dt.hour * 60 + dt.minute
+    if start_m < end_m:
+        return start_m <= cur_m < end_m
+    return cur_m >= start_m or cur_m < end_m
+
+
+@dataclass(frozen=True)
 class AppConfig:
     host: str = "127.0.0.1"
     port: int = 8780
@@ -98,6 +137,7 @@ class AppConfig:
     themes_dir: Path | None = None
     stt: SttConfig = field(default_factory=SttConfig)
     jobs: JobsConfig = field(default_factory=JobsConfig)
+    knock: KnockConfig = field(default_factory=KnockConfig)
     allowed_origins: tuple[str, ...] = ()
     agents: tuple[dict[str, Any], ...] = ()
     config_path: Path | None = None
@@ -143,6 +183,10 @@ def _merge_config(defaults: dict[str, Any], loaded: dict[str, Any]) -> dict[str,
             jobs_merged = dict(defaults["jobs"])
             jobs_merged.update(value)
             merged["jobs"] = jobs_merged
+        elif key == "knock" and isinstance(value, dict):
+            knock_merged = dict(defaults["knock"])
+            knock_merged.update(value)
+            merged["knock"] = knock_merged
         else:
             merged[key] = value
     return merged
@@ -263,6 +307,27 @@ def _validate_and_build(raw: dict[str, Any], *, base_dir: Path, config_path: Pat
         max_tail_bytes=max_tail_bytes,
     )
 
+    knock_raw = raw.get("knock", {})
+    if not isinstance(knock_raw, dict):
+        raise ValueError("config.knock must be an object")
+    qh_start = str(knock_raw.get("quiet_hours_start", "23:00") or "23:00").strip()
+    qh_end = str(knock_raw.get("quiet_hours_end", "08:00") or "08:00").strip()
+    _parse_hhmm_minutes(qh_start)
+    _parse_hhmm_minutes(qh_end)
+    max_per_hour = knock_raw.get("max_per_hour", 3)
+    if isinstance(max_per_hour, bool) or not isinstance(max_per_hour, int) or max_per_hour <= 0:
+        raise ValueError("config.knock.max_per_hour must be a positive integer")
+    max_per_day = knock_raw.get("max_per_day", 10)
+    if isinstance(max_per_day, bool) or not isinstance(max_per_day, int) or max_per_day <= 0:
+        raise ValueError("config.knock.max_per_day must be a positive integer")
+    knock = KnockConfig(
+        enabled=bool(knock_raw.get("enabled", True)),
+        quiet_hours_start=qh_start,
+        quiet_hours_end=qh_end,
+        max_per_hour=max_per_hour,
+        max_per_day=max_per_day,
+    )
+
     return AppConfig(
         host=host.strip(),
         port=port,
@@ -274,6 +339,7 @@ def _validate_and_build(raw: dict[str, Any], *, base_dir: Path, config_path: Pat
         themes_dir=themes_dir,
         stt=stt,
         jobs=jobs,
+        knock=knock,
         allowed_origins=tuple(allowed_origins_raw),
         agents=tuple(dict(a) for a in agents_raw),
         config_path=config_path,

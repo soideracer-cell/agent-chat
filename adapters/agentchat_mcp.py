@@ -214,6 +214,24 @@ class AgentChatClient:
             body["reply_to_id"] = reply_to_id.strip()
         return self._request_json("POST", f"/api/rooms/{target_room}/messages", json_body=body)
 
+    def knock(
+        self,
+        *,
+        text: str | None = None,
+        parts: list[dict[str, Any]] | None = None,
+        client_msg_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if parts:
+            body["parts"] = parts
+        elif text is not None and text.strip():
+            body["text"] = text.strip()
+        else:
+            raise ValueError("provide non-empty 'text' or 'parts'")
+        if isinstance(client_msg_id, str) and client_msg_id.strip():
+            body["client_msg_id"] = client_msg_id.strip()
+        return self._request_json("POST", "/api/agents/self/knock", json_body=body)
+
     def create_reminder(
         self,
         *,
@@ -641,6 +659,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["job_id"],
         },
     },
+    {
+        "name": "knock",
+        "description": (
+            "Send a proactive DM-only knock message to the owner via POST /api/agents/self/knock. "
+            "Always routed to the 1v1 DM room (never groups), silently deferred during quiet hours "
+            "(23:00-08:00 by default), and rate-limited server-side."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Plain text knock message."},
+                "parts": {"type": "array", "description": "Optional structured AgentChat parts[] array.", "items": {"type": "object"}},
+                "client_msg_id": {"type": "string", "description": "Optional idempotency key to prevent duplicate knocks."},
+            },
+        },
+    },
 ]
 
 
@@ -690,6 +724,8 @@ class AgentChatMcpServer:
                 return self._tool_send_file(args)
             if name == "send_message":
                 return self._tool_send_message(args)
+            if name == "knock":
+                return self._tool_knock(args)
             if name == "create_reminder":
                 return self._tool_create_reminder(args)
             if name == "list_reminders":
@@ -900,6 +936,23 @@ class AgentChatMcpServer:
         )
         msg = res.get("message") or {}
         return _format_tool_result({"sent": True, "message_id": msg.get("id"), "seq": msg.get("seq")})
+
+    def _tool_knock(self, args: dict[str, Any]) -> dict[str, Any]:
+        parts_raw = args.get("parts")
+        parts: list[dict[str, Any]] | None = None
+        text: str | None = None
+        if isinstance(parts_raw, list) and parts_raw:
+            parts = [p for p in parts_raw if isinstance(p, dict)]
+            if not parts:
+                raise ValueError("parts must contain at least one object")
+        else:
+            raw_text = str(args.get("text") or "").strip()
+            if not raw_text:
+                raise ValueError("provide non-empty 'text' or 'parts'")
+            text = raw_text
+        client_msg_id = args.get("client_msg_id") if isinstance(args.get("client_msg_id"), str) else None
+        res = self.client.knock(text=text, parts=parts, client_msg_id=client_msg_id)
+        return _format_tool_result(res)
 
     def _tool_create_reminder(self, args: dict[str, Any]) -> dict[str, Any]:
         text = str(args.get("text") or "").strip()

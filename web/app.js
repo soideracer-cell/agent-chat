@@ -58,6 +58,7 @@ const state = {
   rooms: [],
   activeRoomId: null,
   messagesByRoom: new Map(), // roomId -> array of confirmed messages (sorted by seq)
+  hydratedRooms: new Set(), // roomIds whose history has been loaded from server
   outboxByRoom: new Map(), // roomId -> array of optimistic/pending/failed outbox items
   pendingUploadBlobs: new Map(), // clientMsgId -> { kind, file, filename, dims, durationMs, previewUrl }
   hasMoreByRoom: new Map(),
@@ -110,6 +111,8 @@ function cacheElements() {
     "conn-badge",
     "rooms-conn-bar",
     "btn-new-group",
+    "btn-pending",
+    "pending-badge",
     "btn-open-devices",
     "rooms-list",
     "rooms-empty",
@@ -228,6 +231,15 @@ function cacheElements() {
     "group-settings-form",
     "group-settings-name",
     "group-settings-max-hops",
+    "pending-sheet",
+    "btn-pending-refresh",
+    "btn-pending-close",
+    "pending-jobs-count",
+    "pending-jobs-list",
+    "pending-jobs-empty",
+    "pending-reminders-count",
+    "pending-reminders-list",
+    "pending-reminders-empty",
     "group-settings-hop-count",
     "group-settings-members",
     "group-settings-add-wrap",
@@ -1041,34 +1053,43 @@ async function openRoom(roomId, { updateHash = true } = {}) {
   updateSendButtonVisibility();
   setConnState(state.wsConnected);
 
-  // Hydrate immediately from IndexedDB if memory cache is empty (instant open).
-  let existing = state.messagesByRoom.get(roomId);
-  if (!existing || existing.length === 0) {
+  // Hydrate immediately from IndexedDB if this room hasn't been hydrated yet
+  // (even if a single live WS message like proactive knock already arrived in memory).
+  let isHydrated = state.hydratedRooms.has(roomId);
+  if (!isHydrated) {
     const cachedMsgs = await getRoomMessages(roomId, { limit: 100 });
-    if (cachedMsgs.length && (!state.messagesByRoom.get(roomId) || !state.messagesByRoom.get(roomId).length)) {
-      state.messagesByRoom.set(roomId, sortMessages(cachedMsgs));
-      if (cachedMsgs[0].seq > 1) {
+    if (cachedMsgs.length) {
+      for (const cm of cachedMsgs) {
+        upsertMessage(roomId, cm);
+      }
+      const mergedCached = state.messagesByRoom.get(roomId) || [];
+      if (mergedCached.length && mergedCached[0].seq > 1) {
         state.hasMoreByRoom.set(roomId, true);
       }
-      existing = state.messagesByRoom.get(roomId);
     }
   }
 
-  // Render cached + outbox immediately.
+  // Render cached + live + outbox immediately.
   if (state.activeRoomId === roomId) {
     renderMessagesList(roomId);
     scrollToBottom(false);
   }
 
   try {
-    existing = state.messagesByRoom.get(roomId);
-    if (!existing || existing.length === 0) {
+    let existing = state.messagesByRoom.get(roomId);
+    if (!isHydrated || !existing || existing.length === 0) {
       const data = await api.listMessages(roomId, { limit: 50, timeoutMs: 8000 });
       const fetched = sortMessages(data.messages || []);
-      for (const m of fetched) {
+      const maxFetchedSeq = fetched.length ? Number(fetched[fetched.length - 1].seq) || 0 : 0;
+      const newerLive = (state.messagesByRoom.get(roomId) || []).filter(
+        (m) => (Number(m.seq) || 0) > maxFetchedSeq
+      );
+      const merged = sortMessages([...fetched, ...newerLive]);
+      for (const m of merged) {
         reconcileOutboxWithConfirmed(roomId, m);
       }
-      state.messagesByRoom.set(roomId, fetched);
+      state.messagesByRoom.set(roomId, merged);
+      state.hydratedRooms.add(roomId);
       state.hasMoreByRoom.set(roomId, Boolean(data.has_more));
       room.last_seq = Math.max(Number(room.last_seq) || 0, Number(data.last_seq) || 0);
       saveRoomMessages(roomId, fetched);
@@ -2671,6 +2692,9 @@ const ws = new WsClient(api, {
         const { message: stored, isNew } = upsertMessage(roomId, msg);
         recordModelHintFromMessage(roomId, stored);
         upsertCachedMessage(roomId, stored);
+        if (event.source === "job_done" || (stored.sender_kind === "system" && event.force_notify)) {
+          refreshPendingItems({ render: els["pending-sheet"] && !els["pending-sheet"].hidden });
+        }
         const room = getRoom(roomId);
         if (room) {
           room.last_seq = Math.max(Number(room.last_seq) || 0, Number(stored.seq) || 0);
@@ -3083,6 +3107,195 @@ function openCreateAgentSheet() {
   els["create-agent-sheet"].hidden = false;
 }
 
+let pendingPollTimer = null;
+let pendingLastJobs = [];
+let pendingLastReminders = [];
+
+function formatPendingDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem ? `${m}分${rem}秒` : `${m}分钟`;
+  const h = Math.floor(m / 60);
+  return `${h}小时${m % 60}分`;
+}
+
+function formatPendingTrigger(tsMs) {
+  const ts = Number(tsMs) || 0;
+  if (!ts) return "—";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const diffSec = Math.round((ts - Date.now()) / 1000);
+  if (diffSec <= 0) return `${hh}:${mm} · 即将触发`;
+  if (diffSec < 60) return `${hh}:${mm} · ${diffSec}s 后`;
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${hh}:${mm} · ${diffMin}分钟后`;
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `今天 ${hh}:${mm}`;
+  return `${d.getMonth() + 1}-${d.getDate()} ${hh}:${mm}`;
+}
+
+function updatePendingBadge(jobsCount, remindersCount) {
+  const badge = els["pending-badge"];
+  if (!badge) return;
+  const total = (Number(jobsCount) || 0) + (Number(remindersCount) || 0);
+  if (total > 0) {
+    badge.textContent = total > 99 ? "99+" : String(total);
+    badge.hidden = false;
+  } else {
+    badge.textContent = "0";
+    badge.hidden = true;
+  }
+}
+
+function renderPendingSheet(jobs, reminders) {
+  const jobsList = els["pending-jobs-list"];
+  const jobsEmpty = els["pending-jobs-empty"];
+  const jobsCount = els["pending-jobs-count"];
+  const remList = els["pending-reminders-list"];
+  const remEmpty = els["pending-reminders-empty"];
+  const remCount = els["pending-reminders-count"];
+  if (!jobsList || !remList) return;
+
+  if (jobsCount) jobsCount.textContent = String(jobs.length);
+  if (remCount) remCount.textContent = String(reminders.length);
+  jobsList.textContent = "";
+  remList.textContent = "";
+
+  if (!jobs.length) {
+    if (jobsEmpty) jobsEmpty.hidden = false;
+  } else {
+    if (jobsEmpty) jobsEmpty.hidden = true;
+    for (const job of jobs) {
+      const li = document.createElement("li");
+      li.className = "pending-item";
+
+      const main = document.createElement("div");
+      main.className = "pending-item-main";
+      const title = document.createElement("div");
+      title.className = "pending-item-title";
+      title.textContent = job.label || job.job_id || "未命名任务";
+
+      const meta = document.createElement("div");
+      meta.className = "pending-item-meta";
+      const stateLabel = job.state === "starting" ? "启动中" : "运行中";
+      const elapsedStr = formatPendingDuration(job.elapsed_s);
+      const limitStr = Number(job.timeout_seconds) > 0 ? ` / ${formatPendingDuration(job.timeout_seconds)}` : "";
+      const who = job.agent_display_name || job.agent_id || "";
+      meta.textContent = [who, stateLabel, `${elapsedStr}${limitStr}`].filter(Boolean).join(" · ");
+
+      main.append(title, meta);
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn btn-danger-outline btn-sm pending-cancel-btn";
+      cancelBtn.textContent = "取消";
+      cancelBtn.addEventListener("click", async () => {
+        if (!window.confirm(`确定取消长任务「${job.label || job.job_id}」？`)) return;
+        cancelBtn.disabled = true;
+        try {
+          await api.cancelJob(job.job_id);
+          showToast("已发送取消请求");
+          await refreshPendingItems({ render: true });
+        } catch (err) {
+          cancelBtn.disabled = false;
+          showToast(`取消失败：${err?.message || err?.code || "请重试"}`);
+        }
+      });
+
+      li.append(main, cancelBtn);
+      jobsList.appendChild(li);
+    }
+  }
+
+  if (!reminders.length) {
+    if (remEmpty) remEmpty.hidden = false;
+  } else {
+    if (remEmpty) remEmpty.hidden = true;
+    for (const rem of reminders) {
+      const li = document.createElement("li");
+      li.className = "pending-item";
+
+      const main = document.createElement("div");
+      main.className = "pending-item-main";
+      const title = document.createElement("div");
+      title.className = "pending-item-title";
+      title.textContent = rem.text || "定时提醒";
+
+      const meta = document.createElement("div");
+      meta.className = "pending-item-meta";
+      const notifyTag = rem.notify_agent ? " · 会叫醒 Agent" : "";
+      meta.textContent = `${formatPendingTrigger(rem.trigger_at_ms)}${notifyTag}`;
+
+      main.append(title, meta);
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn btn-danger-outline btn-sm pending-cancel-btn";
+      cancelBtn.textContent = "取消";
+      cancelBtn.addEventListener("click", async () => {
+        cancelBtn.disabled = true;
+        try {
+          await api.cancelReminder(rem.id);
+          showToast("提醒已取消");
+          await refreshPendingItems({ render: true });
+        } catch (err) {
+          cancelBtn.disabled = false;
+          showToast(`取消失败：${err?.message || err?.code || "请重试"}`);
+        }
+      });
+
+      li.append(main, cancelBtn);
+      remList.appendChild(li);
+    }
+  }
+}
+
+async function refreshPendingItems({ render = false } = {}) {
+  if (state.offlineMode) return;
+  try {
+    const [jobsData, remData] = await Promise.all([
+      api.listJobs({ state: "active", limit: 30 }).catch(() => ({ jobs: [] })),
+      api.listReminders({ status: "pending" }).catch(() => ({ reminders: [] })),
+    ]);
+    pendingLastJobs = Array.isArray(jobsData?.jobs) ? jobsData.jobs : [];
+    pendingLastReminders = Array.isArray(remData?.reminders) ? remData.reminders : [];
+    updatePendingBadge(pendingLastJobs.length, pendingLastReminders.length);
+    if (render) {
+      renderPendingSheet(pendingLastJobs, pendingLastReminders);
+    }
+  } catch {
+    // Best-effort badge refresh
+  }
+}
+
+function openPendingSheet() {
+  if (!els["pending-sheet"]) return;
+  els["pending-sheet"].hidden = false;
+  renderPendingSheet(pendingLastJobs, pendingLastReminders);
+  refreshPendingItems({ render: true });
+  if (pendingPollTimer !== null) clearInterval(pendingPollTimer);
+  pendingPollTimer = setInterval(() => {
+    if (els["pending-sheet"] && !els["pending-sheet"].hidden) {
+      refreshPendingItems({ render: true });
+    }
+  }, 5000);
+}
+
+function closePendingSheet() {
+  if (pendingPollTimer !== null) {
+    clearInterval(pendingPollTimer);
+    pendingPollTimer = null;
+  }
+  if (els["pending-sheet"]) els["pending-sheet"].hidden = true;
+}
+
 function closeCreateAgentSheet() {
   if (els["create-agent-sheet"]) els["create-agent-sheet"].hidden = true;
 }
@@ -3320,6 +3533,7 @@ async function resetToPairView(toastMessage, { clearCache = false } = {}) {
   state.activeRoomId = null;
   state.offlineMode = false;
   state.messagesByRoom.clear();
+  state.hydratedRooms.clear();
   state.outboxByRoom.clear();
   state.hasMoreByRoom.clear();
   state.pendingUploadBlobs.forEach((info) => {
@@ -3515,6 +3729,7 @@ async function enterAuthenticatedApp({ timeoutMs = 8000 } = {}) {
   if (state.health) setMeta("health", state.health);
 
   // Refresh sticker manifest in background so offline drawer works even before opening it.
+  refreshPendingItems({ render: false });
   api
     .listStickers()
     .then((data) => {
@@ -3582,6 +3797,12 @@ function bindEvents() {
   });
 
   // Rooms view
+  els["btn-pending"]?.addEventListener("click", () => openPendingSheet());
+  els["btn-pending-refresh"]?.addEventListener("click", () => refreshPendingItems({ render: true }));
+  els["btn-pending-close"]?.addEventListener("click", () => closePendingSheet());
+  els["pending-sheet"]?.addEventListener("click", (ev) => {
+    if (ev.target === els["pending-sheet"]) closePendingSheet();
+  });
   els["btn-new-group"]?.addEventListener("click", () => openCreateGroupSheet());
   els["btn-open-devices"].addEventListener("click", () => openDevicesView());
 
@@ -4127,6 +4348,10 @@ function bindEvents() {
     handleBackButton: () => {
       if (els["lightbox"] && !els["lightbox"].hidden) {
         closeLightbox();
+        return true;
+      }
+      if (els["pending-sheet"] && !els["pending-sheet"].hidden) {
+        closePendingSheet();
         return true;
       }
       if (els["create-agent-sheet"] && !els["create-agent-sheet"].hidden) {

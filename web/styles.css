@@ -2500,6 +2500,115 @@ code {
 }
 
 /* Toast */
+/* Pending tasks & reminders sheet (挂着的事) */
+.icon-btn-badge {
+  position: relative;
+}
+
+.icon-badge {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+
+.sheet-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.pending-sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pending-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pending-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.pending-section-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.pending-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pending-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.pending-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pending-item-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pending-item-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.pending-cancel-btn {
+  flex: 0 0 auto;
+}
+
+.pending-empty {
+  padding: 12px;
+  border-radius: 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
+  background: var(--surface-alt);
+  border: 1px dashed var(--border);
+}
+
 .toast {
   position: fixed;
   left: 50%;

@@ -251,6 +251,7 @@ class TestBatchAAndMcp(AioHTTPTestCase):
                 "job_logs",
                 "list_jobs",
                 "cancel_job",
+                "knock",
             ],
         )
 

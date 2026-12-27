@@ -112,6 +112,10 @@
           <span id="conn-badge" class="conn-badge" hidden>重连中</span>
         </div>
         <div class="topbar-right">
+          <button id="btn-pending" class="icon-btn icon-btn-badge" type="button" aria-label="挂着的事" title="挂着的事">
+            <span class="icon-svg" data-icon="clock"></span>
+            <span id="pending-badge" class="icon-badge" hidden>0</span>
+          </button>
           <button id="btn-new-group" class="icon-btn" type="button" aria-label="新建群聊" title="新建群聊">
             <span class="icon-svg" data-icon="plus"></span>
           </button>
@@ -668,6 +672,41 @@
               <button id="btn-copy-agent-token" class="btn btn-primary btn-sm" type="button">复制 Token</button>
               <button id="btn-copy-agent-summary" class="btn btn-secondary btn-sm" type="button">复制接入摘要</button>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Pending Tasks & Reminders sheet (心愿 2: 挂着的事) -->
+    <div id="pending-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="挂着的事">
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title">挂着的事</h2>
+          <div class="sheet-head-actions">
+            <button id="btn-pending-refresh" class="icon-btn icon-btn-sm" type="button" aria-label="刷新" title="刷新">
+              <span class="icon-svg" data-icon="refresh"></span>
+            </button>
+            <button id="btn-pending-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+              <span class="icon-svg" data-icon="close"></span>
+            </button>
+          </div>
+        </div>
+        <div class="sheet-body pending-sheet-body">
+          <div class="pending-section">
+            <div class="pending-section-head">
+              <span class="pending-section-title">进行中的长任务</span>
+              <span id="pending-jobs-count" class="tag tag-muted">0</span>
+            </div>
+            <ul id="pending-jobs-list" class="pending-list"></ul>
+            <div id="pending-jobs-empty" class="pending-empty" hidden>暂无进行中的长任务</div>
+          </div>
+          <div class="pending-section">
+            <div class="pending-section-head">
+              <span class="pending-section-title">待触发提醒</span>
+              <span id="pending-reminders-count" class="tag tag-muted">0</span>
+            </div>
+            <ul id="pending-reminders-list" class="pending-list"></ul>
+            <div id="pending-reminders-empty" class="pending-empty" hidden>暂无待触发的提醒</div>
           </div>
         </div>
       </div>

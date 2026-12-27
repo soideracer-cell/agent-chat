@@ -442,6 +442,17 @@ export class AgentChatClient {
     return this.request("DELETE", `/api/reminders/${encodeURIComponent(reminderId)}`);
   }
 
+  listJobs({ state = "active", limit = 20 } = {}) {
+    const params = new URLSearchParams();
+    if (state) params.set("state", String(state));
+    if (limit != null) params.set("limit", String(limit));
+    return this.request("GET", `/api/jobs?${params.toString()}`);
+  }
+
+  cancelJob(jobId) {
+    return this.request("POST", `/api/jobs/${encodeURIComponent(jobId)}/cancel`);
+  }
+
   // Assets
   uploadAsset(blob, filename, { width, height, durationMs } = {}) {
     const form = new FormData();

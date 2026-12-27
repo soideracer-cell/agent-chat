@@ -252,6 +252,8 @@ AGENTCHAT_ROOM_ID=rm_...
 > **长任务约定**：预计耗时超过 **十几秒**（尤其是接近/超过 **3 分钟**）的命令（音视频转写、下载、ffmpeg、渲染、TTS、check/snapshot、构建等）均建议优先走 `run_job` 托管执行，避免回合内普通工具被新消息抢断或撞上 300s 回合超时 `taskkill /T`；多步骤编排建议在工作目录维护轻量 `SPEC.md` 进度卡。若本机启用了 `jobs.enabled: true`，内部接口仅监听 `127.0.0.1:<jobs.internal_port>`（默认 `8781`），MCP 可通过 `AGENTCHAT_JOBS_URL` 指向该回环地址（不暴露在 Tailscale 端口上）。
 >
 > **定向唤醒与队列去重建议**：`source == "job_done"` 事件会附带 `job_meta: { job_id, label, job_state, exit_code, finished_at, elapsed_s }`（服务端保证每条 `job_done_<job_id>` 严格只入库并派发一次）。外部适配器应在本地队列按 `job_id` 去重，并在收到高优先级人类插话（如「取消」「改需求」）时优先处理或合并/跳过队列中已过期的旧 `job_done` 唤醒，避免逐条补回旧通知浪费回合。
+>
+> **主动敲门小邮差（`POST /api/agents/self/knock`）**：后台巡逻脚本等独立任务无需经过聊天回合，可直接持 Agent Bearer Token 调用 `POST /api/agents/self/knock`（入参 `{ "text": "..." }` 或 `{ "parts": [...] }`，可选 `client_msg_id` 幂等）。服务端强制只投递到该 Agent 与 `owner` 的 1v1 私聊房（杜绝发群刷屏），并在 `config.knock.quiet_hours_start`～`quiet_hours_end`（默认 `23:00`–`08:00`）返回 `202 { "sent": false, "deferred": true, "reason": "quiet_hours" }` 静默暂缓不发，同时执行每小时/每天限频（`429`）。
 
 ---
 

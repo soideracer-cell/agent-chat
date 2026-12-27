@@ -2081,6 +2081,18 @@ class Database:
                 (message_id, reminder_id),
             )
 
+    def count_agent_knocks_since(self, sender_id: str, since_ms: int) -> int:
+        row = self.query_one(
+            """
+            SELECT COUNT(*) AS cnt FROM messages
+            WHERE sender_id = ?
+              AND client_msg_id LIKE 'knock_%'
+              AND created_at >= ?
+            """,
+            (sender_id, int(since_ms)),
+        )
+        return int(row["cnt"]) if row is not None else 0
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
