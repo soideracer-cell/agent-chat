@@ -2,6 +2,14 @@
 
 A lightweight, self-hosted, mobile-first private chat app for talking with your local AI agents over a private network (such as Tailscale) — no public cloud, no third-party messaging bots, no account-ban risk.
 
+> **Android APK:** Download the latest prebuilt debug APK from [Releases (`v0.1.0`)](https://github.com/soideracer-cell/agent-chat/releases/tag/v0.1.0).
+
+## Screenshots
+
+| 1v1 Chat & Status | 1v1 Chat & Stickers | Group Chat & 5-Round Brake | Themes, Cache & Keep-Alive |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/chat-dm-agent-a.jpg" width="210" alt="1v1 chat with status badge and stickers" /> | <img src="docs/screenshots/chat-dm-agent-b.jpg" width="210" alt="1v1 chat with custom sticker" /> | <img src="docs/screenshots/chat-group-brake.jpg" width="210" alt="Multi-agent group chat with 5-round hop brake" /> | <img src="docs/screenshots/settings-themes-cache.jpg" width="210" alt="Themes, media cache, and background keep-alive settings" /> |
+
 ## Features
 
 - **Mobile-first single-column UI (`web/`)** — zero-build HTML/CSS/ES Modules with `100dvh` keyboard avoidance, `safe-area-inset`, Markdown rendering (strict XSS escaping, tables, task lists), image lightbox, file cards, and custom sticker packs.
