@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from typing import Any
 
@@ -11,6 +12,23 @@ from .db import Database, now_ms
 from .ws import WsHub
 
 logger = logging.getLogger("agentchat.reminders")
+
+
+def _parse_target_agent_ids(row: Any) -> list[str] | None:
+    try:
+        raw = row["target_agent_ids_json"]
+    except (KeyError, IndexError):
+        return None
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, list):
+        return None
+    cleaned = [str(x).strip() for x in parsed if isinstance(x, str) and str(x).strip()]
+    return cleaned or None
 
 
 def serialize_reminder(row: Any) -> dict[str, Any]:
@@ -21,6 +39,7 @@ def serialize_reminder(row: Any) -> dict[str, Any]:
         "text": row["text"],
         "trigger_at_ms": int(row["trigger_at_ms"]),
         "notify_agent": bool(row["notify_agent"]),
+        "target_agent_ids": _parse_target_agent_ids(row),
         "status": row["status"],
         "fired_message_id": row["fired_message_id"],
         "created_at": int(row["created_at"]),
@@ -82,11 +101,33 @@ class ReminderScheduler:
                 logger.warning("Skipping reminder %s: room %s no longer exists", reminder_id, room_id)
                 continue
 
+            target_agent_ids_for_msg: list[str] = []
+            if notify_agent:
+                selected_targets = _parse_target_agent_ids(row)
+                allowed_set = set(selected_targets) if selected_targets else None
+                for mid in self.db.get_room_member_ids(room_id):
+                    if allowed_set is not None and mid not in allowed_set:
+                        continue
+                    prow = self.db.get_principal(mid)
+                    if prow is not None and str(prow["kind"]) == "agent" and int(prow["enabled"]) == 1:
+                        target_agent_ids_for_msg.append(mid)
+
             if notify_agent:
                 # Emit as owner human text so bridge adapters naturally wake a turn.
                 sender_id = "owner"
                 sender_kind = "human"
-                parts: list[dict[str, Any]] = [{"type": "text", "text": f"⏰ 定时提醒：{text}"}]
+                if str(room_row["kind"]) == "group" and target_agent_ids_for_msg:
+                    selected_targets = _parse_target_agent_ids(row)
+                    mention_names: list[str] = []
+                    for mid in target_agent_ids_for_msg:
+                        prow = self.db.get_principal(mid)
+                        name = str(prow["display_name"]).strip() if prow is not None and prow["display_name"] else mid
+                        mention_names.append(f"@{name}")
+                    scope_label = "点名唤醒" if selected_targets else "唤醒全员"
+                    msg_text = f"⏰ 定时提醒（{scope_label} {' '.join(mention_names)}）：{text}"
+                else:
+                    msg_text = f"⏰ 定时提醒：{text}"
+                parts: list[dict[str, Any]] = [{"type": "text", "text": msg_text}]
             else:
                 # Emit as system notice so bridge adapters stay silent and do not start a turn.
                 sender_id = "system"
@@ -108,12 +149,6 @@ class ReminderScheduler:
             self.db.set_reminder_fired_message(reminder_id, str(msg_row["id"]))
             if created:
                 msg_dict = self.ws_hub.serialize_message(msg_row)
-                dispatch_targets: list[str] = []
-                if notify_agent:
-                    for mid in self.db.get_room_member_ids(room_id):
-                        prow = self.db.get_principal(mid)
-                        if prow is not None and str(prow["kind"]) == "agent" and int(prow["enabled"]) == 1:
-                            dispatch_targets.append(mid)
                 await self.ws_hub.broadcast_message_created(
                     room_row,
                     msg_dict,
@@ -121,7 +156,9 @@ class ReminderScheduler:
                     command=None,
                     sender_display_name="定时提醒",
                     force_notify=True,
-                    dispatch_targets=dispatch_targets,
+                    source="reminder",
+                    mentions=target_agent_ids_for_msg if notify_agent else None,
+                    dispatch_targets=target_agent_ids_for_msg if notify_agent else [],
                 )
             fired_count += 1
         return fired_count

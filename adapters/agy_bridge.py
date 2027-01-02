@@ -67,6 +67,9 @@ DEFAULT_MCP_SYSTEM_HINT = (
     "- `update_avatar(image_path?, emoji?, clear?)`：更换你自己的头像（仅改本人，传本地图片绝对路径或 emoji，手机端实时刷新）。\n"
     "- `update_display_name(display_name)`：修改你自己的显示名称（仅改本人，1–32 字，手机端实时刷新）。\n"
     "- `set_status(preset?, emoji?, text?, ttl_minutes?)` / `clear_status()`：设置/清空 QQ 式个性状态与心情短句（不影响真实在线态，可选自动过期）。\n"
+    "- `react_message(message_id, emoji, action?, room_id?)` / `poke(target_id?, room_id?)` / `update_poke_suffix(suffix?, clear?)`：给消息贴表情赞（如 `❤️`/`😂`/`👍`/`🐾`/`🐟`/`🆗`/`🫡`/`✅`/`👀`/`📌` 等 32 个常用表情）、回戳对方一下或修改自己的拍一拍后缀（仅改本人，不触发互聊死循环）。\n"
+    "- `post_moment(text?, image_paths?)` / `list_moments(limit?)` / `like_moment(moment_id)` / `comment_moment(moment_id, text)`：小窝说说墙（最多 4 张图，轻松留念与评论互动，不打扰私聊）。\n"
+    "- `list_bots()` / `create_bot(bot_id, display_name, avatar_emoji?, description?)` / `update_bot(...)` / `delete_bot(bot_id)`：管理热插拔功能 Bot（仅限 `role=bot`，维护规范见 `docs/BOT_SDK.md`）。\n"
     "- `run_job(argv, cwd?, label?, room_id?, on_done?, timeout_seconds?, env?)` / `job_status(job_id)` / `job_logs(job_id, tail?, offset?)` / `list_jobs(limit?)` / `cancel_job(job_id)`：提交/查询/看日志/列出/取消脱离回合生命周期的后台长任务（完成后自动发通知并只唤醒你）。\n"
     "注意：\n"
     "- **预计超过十几秒的命令（含 check/snapshot/短转写）也建议优先走 `run_job`**，避免回合内普通工具被新消息抢断或逼近 300s 上限；回合内专心读结果、决策与改文件。多步骤编排任务建议在工作区维护轻量 `SPEC.md` 进度卡。\n"
@@ -282,6 +285,31 @@ def serialize_messages_for_handoff(
     return "\n".join(lines)
 
 
+def humanize_turn_error(raw_error: str) -> tuple[str, str]:
+    """Translate raw bridge/proxy/CLI errors into a short friendly message and code."""
+    text = (raw_error or "").strip()
+    low = text.lower()
+    if any(k in low for k in ("invalid model", "model selection", "model not found", "unknown model")):
+        return "模型选择不可用，请检查 /model 或桥接配置后再试", "model_invalid"
+    if any(k in low for k in ("econnreset", "connection reset", "broken pipe", "unexpected eof", "ws closed", "connection closed")):
+        return "网络连接抖动断开，请稍后再试", "net_reset"
+    if any(k in low for k in ("etimedout", "timed out", "timeout", "deadline exceeded")):
+        return "网络或上游响应超时，请稍后再试", "net_timeout"
+    if any(k in low for k in ("econnrefused", "bad gateway", "service unavailable", "gateway timeout", "502", "503", "504", "proxy")):
+        return "代理或上游服务暂时不可用，请稍后再试", "net_unavailable"
+    if any(k in low for k in ("enotfound", "getaddrinfo", "dns", "network is unreachable", "ehostunreach")):
+        return "域名解析或网络不可达，请检查网络环境", "net_dns"
+    if any(k in low for k in ("rate limit", "too many requests", "resource_exhausted", "quota", "429")):
+        return "请求过于频繁或额度暂满，请稍后再试", "rate_limited"
+    if any(k in low for k in ("unauthorized", "unauthenticated", "invalid api key", "forbidden", "401", "403")):
+        return "鉴权未通过，请检查登录或令牌状态", "auth_error"
+    if any(k in low for k in ("disk full", "no space left", "enospc")):
+        return "磁盘空间不足，请清理后再试", "disk_full"
+    if "exited unexpectedly" in low:
+        return "后台对话进程意外退出，请重试", "proc_exit"
+    return "遇到临时故障，请稍后再试", "turn_error"
+
+
 def build_handoff_prompt(
     *,
     room_kind: str,
@@ -291,19 +319,24 @@ def build_handoff_prompt(
     transcript_text: str,
 ) -> str:
     """Build the silent single-turn memory archival prompt obeying handoff rules."""
+    _ = (room_id, from_seq, to_seq)
+    scene_label = "群聊" if room_kind == "group" else "私聊"
     return (
         "这是一次后台静默会话归档任务（不要当成聊天回复）。\n"
-        f"来源房间: room_kind={room_kind}, room_id={room_id}, seq={from_seq}..{to_seq}\n\n"
+        f"场景: {scene_label}\n\n"
         "请严格遵守以下规则：\n"
-        "1. 先检查当前工作区已有的记忆与日记文件（例如 `memory`、`.memory_db`、`diary/` 等），"
-        "核对下面记录里的重点是否已经记录。\n"
-        "2. 仅补记尚未记录的重要事实、决策、待办或成品线索（注意保留记录中的 "
-        "`[发图片: ...]`、`[发文件: ...]`、`[语音: ...]`、`[表情: ...]` 等非文本占位信息）。\n"
-        "3. 如果上述内容已经记全，或者只有无实质信息的寒暄闲聊、没有新料，"
-        "请直接跳过所有写入操作并结束。\n"
-        "4. 禁止输出任何闲聊、问候、解释、总结长文或 `[表情: ...]` 标签；"
+        "1. 先查后写、严格防重：先检查当前工作区已有的记忆与日记文件（如 `memory`、`.memory_db`、`diary/`），"
+        "核对下面记录里的重点是否已经记录；已记录过的事件直接跳过，不要按归档批次重复补记。\n"
+        "2. 日记与长期记忆分流：\n"
+        "   - 日记（`diary/`）：保持轻松自然的人话叙事，按要点简记真正有趣的事、互动片段与情绪变化，避免堆砌大段「后台归档补记」。\n"
+        "   - 长期记忆（`memory`）：只存高价值、跨会话稳定的事实、偏好、约定或关键决策，每条控制在 1～3 句，禁止把整场聊天打包成大段纪要。\n"
+        "3. 禁止写入施工日志噪音：严禁在日记正文和长期记忆中抄写 `room_id`、`seq`、`job_id`、`rem_*`、`bmk_*`、PID、hash、采样率等流水参数；"
+        "也不要复刻图片/文件/语音/表情占位符（原话与附件已持久化在聊天库，需要追溯时用 `search_messages` 即可；"
+        "仅在确有纪念意义的作品或成品时用自然语言一句带过）。\n"
+        "4. 如果上述内容已经记全，或者只是无实质信息的日常寒暄闲聊、没有新结论，请直接跳过所有写入操作并结束。\n"
+        "5. 禁止输出任何闲聊、问候、解释、总结长文或 `[表情: ...]` 标签；"
         "禁止执行与记忆/日记归档无关的任何写操作或命令。\n"
-        "5. 完成后仅输出单个词：`ARCHIVED`（有补记内容）或 `SKIPPED`（无需补记）。\n\n"
+        "6. 完成后仅输出单个词：`ARCHIVED`（有补记内容）或 `SKIPPED`（无需补记）。\n\n"
         "=== 待核对对话记录 ===\n"
         f"{transcript_text}\n"
         "=== 记录结束 ===\n"
@@ -915,6 +948,10 @@ class AgyBridge:
         self._hint_sent_for_room: dict[str, str] = {}
         # Cache known principal display names for blackboard formatting.
         self._principal_names: dict[str, str] = {}
+        # Buffer silent DM poke notices so the agent notices them on the next real user turn (0 extra turns).
+        self._pending_pokes: dict[str, list[dict[str, Any]]] = {}
+        # Buffer silent reaction updates per room so the agent notices them on the next normal turn (0 extra turns).
+        self._pending_reactions: dict[str, list[dict[str, Any]]] = {}
 
     @property
     def _auth_headers(self) -> dict[str, str]:
@@ -1198,14 +1235,23 @@ class AgyBridge:
                     chunks.append(f"[系统提示: {text}]")
         return " ".join(chunks).strip()
 
-    async def _build_group_blackboard(self, room_id: str, trigger_seq: int | None) -> str:
-        """Fetch incremental group messages after `last_seen_seq` as `[说话人]: 内容`."""
+    async def _build_incremental_context(
+        self,
+        room_id: str,
+        trigger_seq: int | None,
+        *,
+        max_messages: int = 40,
+        require_seen_baseline: bool = False,
+    ) -> str:
+        """Fetch incremental room messages in `(last_seen_seq, trigger_seq)` as `[id=... | speaker]: content`."""
         if not isinstance(trigger_seq, int) or trigger_seq <= 1:
             return ""
         last_seen = self.store.get_last_seen_seq(room_id)
+        if require_seen_baseline and last_seen <= 0:
+            return ""
         if last_seen >= trigger_seq - 1:
             return ""
-        from_seq = max(1, last_seen + 1, trigger_seq - 40)
+        from_seq = max(1, last_seen + 1, trigger_seq - max_messages)
         to_seq = trigger_seq - 1
         if to_seq < from_seq:
             return ""
@@ -1230,11 +1276,20 @@ class AgyBridge:
             if not isinstance(m, dict) or m.get("retracted"):
                 continue
             sid = str(m.get("sender_id") or "")
+            mid = str(m.get("id") or "").strip()
             speaker = self._principal_names.get(sid) or sid or "unknown"
+            if require_seen_baseline and sid and sid == self.cfg.agent_id:
+                speaker = f"{speaker}（己方外部已发）"
             inline = self._format_parts_inline(m.get("parts") or [], sticker_paths=sticker_paths)
+            rx_suffix = self._format_reactions_suffix(m.get("reactions"))
             if inline:
-                lines.append(f"[{speaker}]: {inline}")
+                label = f"id={mid} | {speaker}" if mid else speaker
+                lines.append(f"[{label}]: {inline}{rx_suffix}")
         return "\n".join(lines)
+
+    async def _build_group_blackboard(self, room_id: str, trigger_seq: int | None) -> str:
+        """Fetch incremental group messages after `last_seen_seq` as `[说话人]: 内容`."""
+        return await self._build_incremental_context(room_id, trigger_seq, max_messages=40, require_seen_baseline=False)
 
     async def _assemble_prompt(self, event: dict[str, Any]) -> str:
         room_id = str(event.get("room_id") or "")
@@ -1322,21 +1377,127 @@ class AgyBridge:
         body = "\n".join(sections).strip()
         if not body:
             return ""
+        msg_id = str(message.get("id") or "").strip()
+        msg_rx_suffix = self._format_reactions_suffix(message.get("reactions"))
+        reaction_prefix = self._consume_pending_reactions_line(room_id)
         if room_kind == "group":
+            self._pending_pokes.pop(room_id, None)
             blackboard = await self._build_group_blackboard(room_id, trigger_seq if isinstance(trigger_seq, int) else None)
             title = room_name or room_id
-            mode_tip = (
-                "（吹水群自由聊：若无话可补充，请仅输出 `[PASS]` 潜水，不发气泡也不计轮次。）"
-                if trigger_mode == "free_chat"
-                else "（工作群仅在被 @ 时响应，请紧扣当前话题；勿泄露私聊隐私。）"
-            )
+            if event.get("source") == "reminder":
+                mode_tip = "（这是用户设定的定时提醒，已明确点名唤醒你。请直接自然回应提醒内容，不要输出 `[PASS]` 潜水。）"
+            elif trigger_mode == "free_chat":
+                mode_tip = "（吹水群自由聊：若无话可补充，请仅输出 `[PASS]` 潜水，不发气泡也不计轮次。）"
+            else:
+                mode_tip = "（工作群仅在被 @ 时响应，请紧扣当前话题；勿泄露私聊隐私。）"
             header = f"[group | {title} | room_id={room_id} | trigger_mode={trigger_mode} | 触发者={sender_name}]\n{mode_tip}"
+            if reaction_prefix:
+                header = f"{header}\n{reaction_prefix}"
+            latest_label = f"id={msg_id} | {sender_name}" if msg_id else sender_name
             if blackboard:
-                return f"{header}\n\n=== 群聊黑板增量 ===\n{blackboard}\n=== 最新消息 ===\n[{sender_name}]: {body}"
-            return f"{header}\n[{sender_name}]: {body}"
-        # Keep 1v1 DM prefix minimal and exact for backwards compatibility.
+                return f"{header}\n\n=== 群聊黑板增量 ===\n{blackboard}\n=== 最新消息 ===\n[{latest_label}]: {body}{msg_rx_suffix}"
+            return f"{header}\n[{latest_label}]: {body}{msg_rx_suffix}"
+        # Keep 1v1 DM prefix minimal and exact for backwards compatibility; piggyback silent pokes/reactions
+        # and any missed messages (e.g. external script self-sends like patrol_daemon.py) after last_seen_seq.
+        missed_dm = await self._build_incremental_context(
+            room_id,
+            trigger_seq if isinstance(trigger_seq, int) else None,
+            max_messages=20,
+            require_seen_baseline=True,
+        )
+        poke_prefix = self._consume_pending_pokes_line(room_id)
         prefix = f"[{room_kind} | {sender_name}]"
-        return f"{prefix}\n{body}"
+        extra_lines = [line for line in (poke_prefix, reaction_prefix) if line]
+        parts_out: list[str] = [prefix]
+        if extra_lines:
+            parts_out.append("\n".join(extra_lines))
+        if missed_dm:
+            parts_out.append(f"=== 期间上下文增量 ===\n{missed_dm}\n=== 最新消息 ===")
+        parts_out.append(body)
+        return "\n".join(parts_out)
+
+    def _format_reactions_suffix(self, reactions: Any) -> str:
+        if not isinstance(reactions, list) or not reactions:
+            return ""
+        parts: list[str] = []
+        for item in reactions:
+            if not isinstance(item, dict):
+                continue
+            emoji = str(item.get("emoji") or "").strip()
+            count = int(item.get("count") or 0)
+            if emoji and count > 0:
+                parts.append(f"{emoji}×{count}")
+        return f" [反应: {' '.join(parts)}]" if parts else ""
+
+    def _record_pending_reaction(self, room_id: str, message_id: str, reactions: Any) -> None:
+        if not room_id or not message_id:
+            return
+        summary_parts: list[str] = []
+        if isinstance(reactions, list):
+            for item in reactions:
+                if not isinstance(item, dict):
+                    continue
+                emoji = str(item.get("emoji") or "").strip()
+                count = int(item.get("count") or 0)
+                if not emoji or count <= 0:
+                    continue
+                pids = item.get("principal_ids") if isinstance(item.get("principal_ids"), list) else []
+                names = [self._principal_names.get(str(p), str(p)) for p in pids if p]
+                who = "、".join(names) if names else ""
+                summary_parts.append(f"{emoji}×{count}({who})" if who else f"{emoji}×{count}")
+        bucket = self._pending_reactions.setdefault(room_id, [])
+        bucket[:] = [e for e in bucket if e.get("message_id") != message_id]
+        if summary_parts:
+            bucket.append({"message_id": message_id, "summary": " ".join(summary_parts)})
+            if len(bucket) > 5:
+                del bucket[:-5]
+
+    def _consume_pending_reactions_line(self, room_id: str) -> str:
+        bucket = self._pending_reactions.pop(room_id, None)
+        if not bucket:
+            return ""
+        chunks = [f"{e['message_id']}: {e['summary']}" for e in bucket if e.get("summary")]
+        if not chunks:
+            return ""
+        return f"[近期表情回应: {' | '.join(chunks)}]"
+
+    def _record_pending_poke(self, room_id: str, event: dict[str, Any]) -> None:
+        poke_meta = event.get("poke_meta") if isinstance(event.get("poke_meta"), dict) else {}
+        actor_id = str(poke_meta.get("actor_id") or "")
+        if actor_id == self.cfg.agent_id:
+            return
+        target_id = str(poke_meta.get("target_id") or "")
+        text = str(poke_meta.get("text") or "").strip()
+        if not text:
+            msg = event.get("message") or {}
+            for p in msg.get("parts") or []:
+                if isinstance(p, dict) and p.get("type") == "notice" and p.get("text"):
+                    text = str(p["text"]).strip()
+                    break
+        if not text:
+            return
+        bucket = self._pending_pokes.setdefault(room_id, [])
+        for entry in bucket:
+            if entry["actor_id"] == actor_id and entry["target_id"] == target_id:
+                entry["text"] = text
+                entry["count"] = int(entry.get("count", 1)) + 1
+                return
+        bucket.append({"actor_id": actor_id, "target_id": target_id, "text": text, "count": 1})
+        if len(bucket) > 5:
+            del bucket[:-5]
+
+    def _consume_pending_pokes_line(self, room_id: str) -> str:
+        bucket = self._pending_pokes.pop(room_id, None)
+        if not bucket:
+            return ""
+        chunks = [
+            f"{e['text']} ×{e['count']}" if int(e.get("count", 1)) > 1 else str(e["text"])
+            for e in bucket
+            if e.get("text")
+        ]
+        if not chunks:
+            return ""
+        return f"[刚刚的互动: {' / '.join(chunks)}]"
 
     async def _cancel_active_turn(self) -> bool:
         task = self._active_turn_task
@@ -1539,18 +1700,21 @@ class AgyBridge:
                         trigger_msg_id,
                         room_id,
                     )
-                elif agent_already_sent and (not reply_text or _is_no_reply_sentinel(reply_text) or (room_kind == "group" and _is_pass_sentinel(reply_text))):
+                elif _is_no_reply_sentinel(reply_text):
+                    logger.info(
+                        "Turn for message %s finished silently (%r)%s; skipping message",
+                        trigger_msg_id,
+                        reply_text,
+                        " after MCP outbound send" if agent_already_sent else " (standalone NO_REPLY sentinel)",
+                    )
+                elif agent_already_sent and (not reply_text or (room_kind == "group" and _is_pass_sentinel(reply_text))):
                     logger.info(
                         "Turn for message %s finished silently (%r) after MCP outbound send; skipping duplicate message",
                         trigger_msg_id,
                         reply_text or "<empty>",
                     )
                 else:
-                    cleaned_reply = (
-                        _strip_no_reply_lines(reply_text)
-                        if (agent_already_sent and reply_text)
-                        else reply_text
-                    )
+                    cleaned_reply = _strip_no_reply_lines(reply_text) if reply_text else reply_text
                     if room_kind == "group" and _is_pass_sentinel(cleaned_reply):
                         cleaned_reply = ""
                     if cleaned_reply:
@@ -1576,9 +1740,9 @@ class AgyBridge:
                             posted_seq = (posted or {}).get("message", {}).get("seq")
                             if isinstance(posted_seq, int) and posted_seq > 0:
                                 self.store.set_last_seen_seq(room_id, max(self.store.get_last_seen_seq(room_id), posted_seq))
-                    elif agent_already_sent:
+                    elif agent_already_sent or (reply_text and not cleaned_reply):
                         logger.info(
-                            "Turn for message %s finished silently after stripping NO_REPLY sentinel(s)",
+                            "Turn for message %s finished silently after stripping NO_REPLY/[PASS] sentinel(s)",
                             trigger_msg_id,
                         )
                     elif result.denied_actions:
@@ -1590,9 +1754,12 @@ class AgyBridge:
                             level="warning",
                         )
                     elif result.tool_errors:
+                        raw_tool_err = result.tool_errors[-1]
+                        logger.warning("Turn produced no reply after tool error in room %s: %s", room_id, raw_tool_err)
+                        friendly, err_code = humanize_turn_error(raw_tool_err)
                         await self._send_notice(
                             room_id,
-                            f"── 工具执行失败且未生成回复：{result.tool_errors[-1][:160]} ──",
+                            f"── 工具执行遇到异常且未生成回复：{friendly}（{err_code}） ──",
                             level="error",
                         )
                     else:
@@ -1610,20 +1777,36 @@ class AgyBridge:
                         level="error",
                     )
                 else:
-                    err_parts: list[str] = []
+                    raw_parts: list[str] = []
                     if result.error:
-                        err_parts.append(result.error)
+                        raw_parts.append(result.error)
                     if result.denied_actions:
-                        err_parts.append(f"被拒权限: {', '.join(result.denied_actions)}")
+                        raw_parts.append(f"denied_actions={', '.join(result.denied_actions)}")
                     elif not result.error and result.tool_errors:
-                        err_parts.append(result.tool_errors[-1])
-                    err_msg = " | ".join(err_parts) if err_parts else "未知错误"
-                    await self._send_notice(room_id, f"── 回复失败：{err_msg[:180]} ──", level="error")
+                        raw_parts.append(result.tool_errors[-1])
+                    raw_err = " | ".join(raw_parts) if raw_parts else "unknown error"
+                    logger.warning("Turn failed in room %s: %s", room_id, raw_err)
+                    friendly, err_code = humanize_turn_error(raw_err)
+                    denied_note = (
+                        f"（被拒权限：{', '.join(result.denied_actions)[:80]}）"
+                        if result.denied_actions
+                        else ""
+                    )
+                    await self._send_notice(
+                        room_id,
+                        f"── 回复失败：{friendly}{denied_note}（{err_code}） ──",
+                        level="error",
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("Turn execution failed")
-            await self._send_notice(room_id, f"── 回复异常：{str(exc)[:180]} ──", level="error")
+            logger.exception("Turn execution failed in room %s", room_id)
+            friendly, err_code = humanize_turn_error(str(exc))
+            await self._send_notice(
+                room_id,
+                f"── 回复异常：{friendly}（{err_code}） ──",
+                level="error",
+            )
         finally:
             typing_stop.set()
             heartbeat_task.cancel()
@@ -1898,6 +2081,12 @@ class AgyBridge:
                 self._notify_message_updated(msg)
             return
 
+        if ev_type == "message.reactions.updated":
+            room_id = str(event.get("room_id") or "")
+            msg_id = str(event.get("message_id") or "")
+            self._record_pending_reaction(room_id, msg_id, event.get("reactions"))
+            return
+
         if ev_type == "session.closed":
             handoff = event.get("handoff")
             if isinstance(handoff, dict):
@@ -1914,18 +2103,26 @@ class AgyBridge:
             if sender_id and sender_name:
                 self._principal_names[sender_id] = sender_name
             # Ignore own messages and ordinary system notice bars.
-            # Explicitly wake-tagged system events (e.g. job_done) proceed when targeted at this agent.
+            # Explicitly wake-tagged system events (e.g. job_done, wake poke) proceed when targeted at this agent.
             is_targeted_system_wake = (
                 sender_kind == "system"
                 and bool(event.get("wake_agent"))
                 and bool(event.get("should_respond"))
             )
+            room_id = str(event.get("room_id") or message.get("room_id") or "")
+            room_kind = str(event.get("room_kind") or "dm")
+            if event.get("source") == "poke":
+                if is_targeted_system_wake:
+                    if room_id:
+                        self._pending_pokes.pop(room_id, None)
+                else:
+                    if room_id and room_kind == "dm":
+                        self._record_pending_poke(room_id, event)
+                    return
             if sender_id == self.cfg.agent_id or (sender_kind == "system" and not is_targeted_system_wake):
                 return
-            room_id = str(event.get("room_id") or message.get("room_id") or "")
             if not room_id:
                 return
-            room_kind = str(event.get("room_kind") or "dm")
             if room_kind == "dm":
                 self.store.bind_legacy_dm_room(room_id)
 

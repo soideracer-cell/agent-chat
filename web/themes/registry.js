@@ -54,12 +54,47 @@ export const BUILTIN_THEMES = [
     external: false,
     accentIcon: "✦",
   },
+  {
+    id: "starlight-auto",
+    name: "星光自动 · 昼夜",
+    description: "07:00–19:00 星雾 / 夜间星夜",
+    mode: "auto-starlight",
+    barLight: "#fdf9ff",
+    barDark: "#1b1433",
+    swatches: ["#f8f3fc", "#9b6bff", "#141026"],
+    external: false,
+    accentIcon: "✦",
+  },
+  {
+    id: "deep-sea-fish",
+    name: "深海大肥鱼蓝",
+    description: "深邃海洋蓝与冰青微光",
+    mode: "dark",
+    barColor: "#0c1e2e",
+    swatches: ["#081623", "#22b8cf", "#38d9a9"],
+    external: false,
+  },
+  {
+    id: "warm-paper",
+    name: "护眼暖米纸",
+    description: "温润宣纸米色与琥珀焦糖",
+    mode: "light",
+    barColor: "#faf4ea",
+    swatches: ["#f5ecdc", "#b86b2d", "#fffaf2"],
+    external: false,
+  },
 ];
 
 const EXTERNAL_LINK_ID = "agentchat-external-theme";
 let externalThemes = [];
 let systemMediaQuery = null;
 let systemChangeListener = null;
+let autoStarlightTimer = null;
+
+function isStarlightDaytimeNow() {
+  const hour = new Date().getHours();
+  return hour >= 7 && hour < 19;
+}
 
 function readStoredThemeId() {
   try {
@@ -106,6 +141,13 @@ function resolveThemeBar(theme) {
     return {
       isDark,
       color: isDark ? "#161b23" : "#ffffff",
+    };
+  }
+  if (theme.mode === "auto-starlight") {
+    const isDay = isStarlightDaytimeNow();
+    return {
+      isDark: !isDay,
+      color: isDay ? "#fdf9ff" : "#1b1433",
     };
   }
   const isDark = theme.mode === "dark";
@@ -175,10 +217,30 @@ function ensureSystemWatcher() {
   }
 }
 
+function ensureAutoStarlightWatcher() {
+  if (autoStarlightTimer !== null || typeof window === "undefined") return;
+  autoStarlightTimer = setInterval(() => {
+    if (readStoredThemeId() !== "starlight-auto") return;
+    const root = document.documentElement;
+    const nextResolved = isStarlightDaytimeNow() ? "starlight-neko-light" : "starlight-neko";
+    if (root.getAttribute("data-theme") !== nextResolved) {
+      root.setAttribute("data-theme", nextResolved);
+      const { color, isDark } = resolveThemeBar(findTheme("starlight-auto"));
+      root.setAttribute("data-theme-mode", isDark ? "dark" : "light");
+      syncMetaThemeColor(color);
+      syncNativeSystemBars(color, isDark);
+    }
+  }, 60_000);
+}
+
 export function applyTheme(themeId, { apiClient = null, persist = true } = {}) {
   const theme = findTheme(themeId);
   const root = document.documentElement;
-  root.setAttribute("data-theme", theme.id);
+  const effectiveAttr =
+    theme.mode === "auto-starlight"
+      ? (isStarlightDaytimeNow() ? "starlight-neko-light" : "starlight-neko")
+      : theme.id;
+  root.setAttribute("data-theme", effectiveAttr);
   const { color, isDark } = resolveThemeBar(theme);
   root.setAttribute("data-theme-mode", isDark ? "dark" : "light");
   if (persist) {
@@ -188,6 +250,7 @@ export function applyTheme(themeId, { apiClient = null, persist = true } = {}) {
   syncMetaThemeColor(color);
   syncNativeSystemBars(color, isDark);
   ensureSystemWatcher();
+  ensureAutoStarlightWatcher();
   return theme;
 }
 

@@ -100,9 +100,24 @@ def serialize_principal(
             meta = merged
 
     status = resolve_effective_status(row, ts_ms=ts_ms)
+    meta_dict = meta if isinstance(meta, dict) else {}
+    raw_role = str(meta_dict.get("role") or "").strip().lower()
+    if row["kind"] == "agent":
+        role = "bot" if raw_role == "bot" else "agent"
+    else:
+        role = str(row["kind"])
+    raw_cmds = meta_dict.get("commands")
+    commands = (
+        [c for c in raw_cmds if isinstance(c, dict) and isinstance(c.get("name"), str)]
+        if isinstance(raw_cmds, list)
+        else []
+    )
     return {
         "id": row["id"],
         "kind": row["kind"],
+        "role": role,
+        "commands": commands,
+        "deleted": bool(meta_dict.get("deleted")),
         "display_name": row["display_name"],
         "avatar_asset_id": _get_row_value(row, "avatar_asset_id"),
         "avatar_emoji": _get_row_value(row, "avatar_emoji"),

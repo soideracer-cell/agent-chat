@@ -8,6 +8,7 @@ import {
   parsePairingInput,
 } from "./api.js";
 import {
+  getMeta,
   clearAllCache,
   clearMediaCache,
   deleteOutboxItem,
@@ -21,6 +22,8 @@ import {
   upsertCachedMessage,
 } from "./cache.js";
 import {
+  REACTION_EMOJIS,
+  attachDoubleTapHandler,
   buildDeviceCard,
   buildHighlightedSnippetFragment,
   buildMessageRow,
@@ -32,9 +35,14 @@ import {
   formatTimeShort,
   getActiveStatus,
   hydrateIcons,
+  runDownloadWithFeedback,
   summarizeParts,
+  triggerAvatarBounce,
+  triggerHaptic,
+  updateReactionsInPlace,
   updateVoiceSttInPlace,
 } from "./ui.js";
+import { renderMarkdownElement } from "./markdown.js";
 import {
   applyTheme,
   findTheme,
@@ -67,6 +75,13 @@ const state = {
   draftsByRoom: new Map(), // roomId -> array of { id, kind, part, previewUrl? }
   stickers: null, // array of packs
   activeStickerPack: null,
+  recentStickers: [], // [{ pack, id, file, label, last_used_at }]
+  docPreviewState: null, // { part, kind, text, mode: "rendered"|"raw" }
+  bookmarkedMsgIds: new Set(),
+  bookmarksCategory: "all",
+  expandedJobIds: new Set(),
+  jobTailCache: new Map(), // jobId -> { text, size_bytes, truncated }
+  dndState: null,
   voiceMode: false,
   slashOpen: false,
   searchOpen: false,
@@ -99,6 +114,11 @@ function cacheElements() {
     "view-boot",
     "view-pair",
     "view-rooms",
+    "view-bots",
+    "btn-bots-back",
+    "btn-bots-manage",
+    "bots-rooms-list",
+    "bots-empty",
     "view-chat",
     "view-devices",
     "pair-form",
@@ -111,6 +131,7 @@ function cacheElements() {
     "conn-badge",
     "rooms-conn-bar",
     "btn-new-group",
+    "btn-open-bookmarks",
     "btn-pending",
     "pending-badge",
     "btn-open-devices",
@@ -210,10 +231,23 @@ function cacheElements() {
     "model-custom-form",
     "model-custom-input",
     "btn-model-query",
+    "doc-preview",
+    "btn-doc-preview-close",
+    "doc-preview-name",
+    "doc-preview-meta",
+    "btn-doc-preview-mode",
+    "btn-doc-preview-copy",
+    "doc-preview-download",
+    "doc-preview-body",
     "msg-menu",
+    "msg-menu-reactions",
     "msg-menu-preview",
     "btn-menu-copy",
     "btn-menu-reply",
+    "btn-menu-bookmark",
+    "btn-menu-bookmark-label",
+    "btn-menu-poke",
+    "btn-menu-poke-wake",
     "btn-menu-forward",
     "btn-menu-retract",
     "btn-menu-cancel",
@@ -238,8 +272,54 @@ function cacheElements() {
     "pending-jobs-list",
     "pending-jobs-empty",
     "pending-reminders-count",
+    "btn-pending-add-rem",
+    "pending-add-rem-form",
+    "pending-rem-text",
+    "pending-rem-room",
+    "pending-rem-datetime",
+    "btn-rem-preset-morning",
+    "pending-rem-wake",
+    "pending-rem-targets-wrap",
+    "pending-rem-targets",
+    "btn-pending-rem-cancel",
     "pending-reminders-list",
     "pending-reminders-empty",
+    "bookmarks-sheet",
+    "btn-bookmarks-close",
+    "bookmarks-filter-bar",
+    "bookmarks-list",
+    "bookmarks-empty",
+    "btn-open-moments",
+    "moments-badge",
+    "moments-sheet",
+    "btn-moments-refresh",
+    "btn-moments-close",
+    "moments-composer",
+    "moments-text-input",
+    "moments-img-previews",
+    "moments-pick-label",
+    "moments-file-input",
+    "btn-moments-post",
+    "moments-list",
+    "moments-empty",
+    "weekly-stats-body",
+    "btn-refresh-weekly-stats",
+    "dnd-status-badge",
+    "dnd-enabled-toggle",
+    "dnd-start-input",
+    "dnd-end-input",
+    "btn-dnd-save",
+    "btn-dnd-mute-morning",
+    "btn-dnd-unmute",
+    "storage-msg-badge",
+    "storage-db-size",
+    "storage-assets-size",
+    "storage-disk-free",
+    "storage-last-backup",
+    "btn-create-backup",
+    "export-room-select",
+    "btn-export-md",
+    "btn-export-json",
     "group-settings-hop-count",
     "group-settings-members",
     "group-settings-add-wrap",
@@ -252,6 +332,21 @@ function cacheElements() {
     "create-agent-emoji",
     "create-agent-desc",
     "create-agent-error",
+    "edit-agent-sheet",
+    "edit-agent-title",
+    "btn-edit-agent-close",
+    "edit-agent-form",
+    "edit-agent-id-label",
+    "edit-agent-name",
+    "edit-agent-emoji",
+    "edit-agent-desc",
+    "edit-agent-enabled",
+    "edit-agent-cmds-box",
+    "btn-edit-agent-rotate",
+    "btn-edit-agent-delete",
+    "edit-agent-token-box",
+    "edit-agent-new-token",
+    "btn-copy-edit-token",
     "btn-create-agent-submit",
     "create-agent-result",
     "create-agent-token",
@@ -294,6 +389,7 @@ function showView(name) {
     boot: els["view-boot"],
     pair: els["view-pair"],
     rooms: els["view-rooms"],
+    bots: els["view-bots"],
     chat: els["view-chat"],
     devices: els["view-devices"],
   };
@@ -306,6 +402,7 @@ function showView(name) {
     closeSearchPanel();
     closeMsgMenu();
     closeModelSheet();
+    closeDocPreview();
     closeForwardSheet();
     closeGroupSettingsSheet();
     closeMentionMenu();
@@ -555,11 +652,93 @@ function updateUploadStatus(delta, text = "正在上传…") {
   }
 }
 
+function isBotDmRoom(room) {
+  return Boolean(room && room.kind === "dm" && room.peer && room.peer.role === "bot");
+}
+
+function buildBotInboxRow(botRooms) {
+  const latestRoom = botRooms[0]; // already sorted newest-first
+  const totalUnread = botRooms.reduce((sum, r) => sum + (Number(r.unread_count) || 0), 0);
+  const anyBotOnline = botRooms.some((r) => Boolean(r.peer_online));
+  const latestTs = latestRoom?.last_message?.created_at || latestRoom?.created_at || 0;
+
+  const li = document.createElement("li");
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "room-item room-item-bots";
+
+  const avatarWrap = document.createElement("div");
+  avatarWrap.className = "room-avatar-wrap";
+  const av = document.createElement("div");
+  av.className = "room-avatar-bots";
+  av.textContent = "🤖";
+  avatarWrap.appendChild(av);
+  const dot = document.createElement("span");
+  dot.className = `presence-dot${anyBotOnline ? " is-online" : ""}`;
+  avatarWrap.appendChild(dot);
+
+  const body = document.createElement("div");
+  body.className = "room-body";
+
+  const top = document.createElement("div");
+  top.className = "room-row-top";
+  const nameGroup = document.createElement("div");
+  nameGroup.className = "room-name-group";
+  const nameEl = document.createElement("span");
+  nameEl.className = "room-name";
+  nameEl.textContent = "机器人";
+  nameGroup.appendChild(nameEl);
+  const countPill = document.createElement("span");
+  countPill.className = "room-group-badge";
+  countPill.textContent = `${botRooms.length} 个`;
+  nameGroup.appendChild(countPill);
+  const timeEl = document.createElement("span");
+  timeEl.className = "room-time";
+  timeEl.textContent = latestTs ? formatTimeShort(latestTs) : "";
+  top.append(nameGroup, timeEl);
+
+  const bottom = document.createElement("div");
+  bottom.className = "room-row-bottom";
+  const preview = document.createElement("span");
+  preview.className = "room-preview";
+  if (latestRoom?.last_message) {
+    const botName = latestRoom.peer?.display_name || latestRoom.peer_id || "Bot";
+    const summary = latestRoom.last_message.retracted
+      ? "[消息已撤回]"
+      : summarizeParts(latestRoom.last_message.parts);
+    preview.textContent = `[${botName}] ${summary}`;
+  } else {
+    preview.textContent = botRooms.map((r) => r.peer?.display_name || r.peer_id).filter(Boolean).slice(0, 4).join(" · ") || "点击查看机器人列表";
+  }
+  bottom.appendChild(preview);
+  if (totalUnread > 0) {
+    const badge = document.createElement("span");
+    badge.className = "unread-badge";
+    badge.textContent = totalUnread > 99 ? "99+" : String(totalUnread);
+    bottom.appendChild(badge);
+  }
+
+  body.append(top, bottom);
+  btn.append(avatarWrap, body);
+  btn.addEventListener("click", () => {
+    showView("bots");
+    history.replaceState(null, "", "#/bots");
+    renderRoomsList();
+  });
+  li.appendChild(btn);
+  return li;
+}
+
 function renderRoomsList() {
   const listEl = els["rooms-list"];
+  const botsListEl = els["bots-rooms-list"];
+  const botsEmptyEl = els["bots-empty"];
   listEl.replaceChildren();
+  if (botsListEl) botsListEl.replaceChildren();
+
   if (!state.rooms.length) {
     els["rooms-empty"].hidden = false;
+    if (botsEmptyEl) botsEmptyEl.hidden = false;
     return;
   }
   els["rooms-empty"].hidden = true;
@@ -571,14 +750,74 @@ function renderRoomsList() {
     return tb - ta;
   });
 
+  const regularRooms = [];
+  const botRooms = [];
   for (const room of sorted) {
-    const typingState = state.typingByRoom.get(room.id);
-    const item = buildRoomListItem(room, {
-      api,
-      isTyping: Boolean(typingState?.active),
-      onOpen: (id) => openRoom(id),
-    });
-    listEl.appendChild(item);
+    if (isBotDmRoom(room)) botRooms.push(room);
+    else regularRooms.push(room);
+  }
+
+  // Natural chronological placement (Option A): merge single Bot Inbox row sorted by latest bot activity.
+  const entries = regularRooms.map((r) => ({
+    kind: "room",
+    pinned: Boolean(r.pinned),
+    ts: r.last_message?.created_at || r.created_at || 0,
+    room: r,
+  }));
+  if (botRooms.length > 0) {
+    const latestBotTs = Math.max(
+      ...botRooms.map((r) => r.last_message?.created_at || r.created_at || 0)
+    );
+    entries.push({ kind: "bots", pinned: false, ts: latestBotTs, botRooms });
+  }
+  entries.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.ts - a.ts;
+  });
+
+  for (const entry of entries) {
+    if (entry.kind === "bots") {
+      listEl.appendChild(buildBotInboxRow(entry.botRooms));
+    } else {
+      const room = entry.room;
+      const typingState = state.typingByRoom.get(room.id);
+      const item = buildRoomListItem(room, {
+        api,
+        isTyping: Boolean(typingState?.active),
+        onOpen: (id) => {
+          state.lastListView = "rooms";
+          openRoom(id);
+        },
+      });
+      listEl.appendChild(item);
+    }
+  }
+
+  if (botsListEl) {
+    if (!botRooms.length) {
+      if (botsEmptyEl) botsEmptyEl.hidden = false;
+    } else {
+      if (botsEmptyEl) botsEmptyEl.hidden = true;
+      for (const room of botRooms) {
+        const typingState = state.typingByRoom.get(room.id);
+        const item = buildRoomListItem(room, {
+          api,
+          isTyping: Boolean(typingState?.active),
+          onOpen: (id) => {
+            state.lastListView = "bots";
+            openRoom(id);
+          },
+        });
+        const nameEl = item.querySelector(".room-name");
+        if (nameEl) {
+          const tag = document.createElement("span");
+          tag.className = "bot-role-badge";
+          tag.textContent = "BOT";
+          nameEl.appendChild(tag);
+        }
+        botsListEl.appendChild(item);
+      }
+    }
   }
 }
 
@@ -778,6 +1017,21 @@ function makeMessageCtx() {
     onRetry: (msg) => retryOutboxMessage(msg),
     onDiscard: (msg) => discardOutboxMessage(msg),
     onContextMenu: (msg) => openMsgMenu(msg),
+    onToggleReaction: (msgId, emoji) => handleToggleReaction(state.activeRoomId, msgId, emoji),
+    onPokePrincipal: (principal) => handlePoke(principal?.id, { wakeAgent: false }),
+    onPreviewDoc: (part, kind) => openDocPreview(part, kind),
+    onActionClick: async (msg, btnDef) => {
+      if (!state.activeRoomId || !msg?.id || !btnDef?.id) return;
+      triggerHaptic(22);
+      try {
+        const res = await api.triggerMessageAction(state.activeRoomId, msg.id, btnDef.id);
+        if (res && res.delivered === false) {
+          showToast("该机器人当前离线");
+        }
+      } catch (err) {
+        showToast(`按钮操作失败：${err?.code || err?.message || err}`);
+      }
+    },
   };
 }
 
@@ -1228,8 +1482,52 @@ function clearReplyDraft() {
   els["reply-bar"].hidden = true;
 }
 
+function renderDynamicSlashCommands() {
+  const bar = els["slash-bar"];
+  if (!bar) return;
+  bar.querySelectorAll('[data-dynamic-cmd="1"]').forEach((n) => n.remove());
+  const room = getRoom(state.activeRoomId);
+  if (!room) return;
+  const members = room.kind === "group"
+    ? (Array.isArray(room.members) ? room.members : [])
+    : (room.peer ? [room.peer] : []);
+  const seen = new Set(["new", "stop", "model", "status"]);
+  for (const m of members) {
+    if (!m || m.enabled === false || !Array.isArray(m.commands)) continue;
+    for (const c of m.commands) {
+      const name = String(c?.name || "").trim().toLowerCase();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "slash-chip";
+      chip.setAttribute("data-dynamic-cmd", "1");
+      const strong = document.createElement("strong");
+      strong.textContent = `/${name}`;
+      const desc = document.createElement("span");
+      desc.textContent = c.description || m.display_name || "Bot 命令";
+      chip.append(strong, desc);
+      chip.addEventListener("click", async () => {
+        setSlashOpen(false);
+        const usage = String(c.usage || `/${name}`).trim();
+        if (usage.includes(" ") && els["composer-input"]) {
+          els["composer-input"].value = `/${name} `;
+          els["composer-input"].focus();
+          updateSendButtonVisibility();
+        } else {
+          await sendParts([{ type: "text", text: `/${name}` }], {
+            clearText: els["composer-input"]?.value.startsWith("/"),
+          });
+        }
+      });
+      bar.appendChild(chip);
+    }
+  }
+}
+
 function setSlashOpen(open) {
   state.slashOpen = Boolean(open);
+  if (state.slashOpen) renderDynamicSlashCommands();
   els["slash-bar"].hidden = !state.slashOpen;
 }
 
@@ -1435,17 +1733,239 @@ async function runRoomSearch(rawQuery) {
 }
 
 // ---------------------------------------------------------------------------
+// Wave 1: Doc preview (.md/.txt), Reactions, Poke & Recent Stickers
+// ---------------------------------------------------------------------------
+
+const RECENT_STICKERS_TAB_ID = "__recent__";
+const MAX_RECENT_STICKERS = 24;
+const MAX_DOC_PREVIEW_BYTES = 1024 * 1024; // 1 MB
+
+function renderDocPreviewContent() {
+  const st = state.docPreviewState;
+  const bodyEl = els["doc-preview-body"];
+  const modeBtn = els["btn-doc-preview-mode"];
+  if (!st || !bodyEl) return;
+
+  bodyEl.replaceChildren();
+  if (st.kind === "markdown") {
+    if (modeBtn) {
+      modeBtn.hidden = false;
+      modeBtn.textContent = st.mode === "raw" ? "渲染" : "原文";
+    }
+    if (st.mode === "raw") {
+      const pre = document.createElement("pre");
+      pre.className = "doc-preview-raw";
+      pre.textContent = st.text;
+      bodyEl.appendChild(pre);
+    } else {
+      bodyEl.appendChild(
+        renderMarkdownElement(st.text, {
+          onCopy: (ok) => showToast(ok ? "代码已复制" : "复制失败"),
+        })
+      );
+    }
+  } else {
+    if (modeBtn) modeBtn.hidden = true;
+    const pre = document.createElement("pre");
+    pre.className = "doc-preview-raw";
+    pre.textContent = st.text;
+    bodyEl.appendChild(pre);
+  }
+}
+
+async function openDocPreview(part, kind) {
+  if (!part?.asset_id || !els["doc-preview"]) return;
+  const path = api.assetPath(part.asset_id);
+  const name = part.name || "文档";
+  const sizeBytes = Number(part.size_bytes) || 0;
+
+  els["doc-preview-name"].textContent = name;
+  els["doc-preview-meta"].textContent = `${kind === "markdown" ? "Markdown" : "纯文本"} · ${formatBytes(sizeBytes)}`;
+  els["btn-doc-preview-mode"].hidden = true;
+  const dl = els["doc-preview-download"];
+  dl.href = api.useCookie ? api.buildUrl(path) : "#";
+  dl.download = name;
+  dl.onclick = (ev) => {
+    ev.preventDefault();
+    runDownloadWithFeedback(dl, {
+      path,
+      filename: name,
+      api,
+      onToast: (msg) => showToast(msg),
+      compact: true,
+    });
+  };
+
+  state.docPreviewState = { part, kind, text: "", mode: kind === "markdown" ? "rendered" : "raw" };
+  els["doc-preview-body"].replaceChildren();
+  const loading = document.createElement("div");
+  loading.className = "doc-preview-state";
+  loading.textContent = sizeBytes > MAX_DOC_PREVIEW_BYTES ? "文件较大，正在检查…" : "正在加载文档…";
+  els["doc-preview-body"].appendChild(loading);
+  els["doc-preview"].hidden = false;
+
+  if (sizeBytes > MAX_DOC_PREVIEW_BYTES) {
+    loading.textContent = `文件超过 ${formatBytes(MAX_DOC_PREVIEW_BYTES)} 预览上限，请点击右上角下载查看`;
+    return;
+  }
+  try {
+    const text = await api.fetchTextAsset(path, { maxBytes: MAX_DOC_PREVIEW_BYTES });
+    if (!state.docPreviewState || state.docPreviewState.part.asset_id !== part.asset_id) return;
+    state.docPreviewState.text = text;
+    renderDocPreviewContent();
+  } catch (err) {
+    if (!state.docPreviewState || state.docPreviewState.part.asset_id !== part.asset_id) return;
+    loading.textContent =
+      err?.code === "preview_too_large"
+        ? `文件超过 ${formatBytes(MAX_DOC_PREVIEW_BYTES)} 预览上限，请点击右上角下载查看`
+        : "加载文档失败（可尝试下载查看）";
+  }
+}
+
+function closeDocPreview() {
+  state.docPreviewState = null;
+  if (els["doc-preview"]) els["doc-preview"].hidden = true;
+  if (els["doc-preview-body"]) els["doc-preview-body"].replaceChildren();
+}
+
+function applyMessageReactions(roomId, messageId, reactions) {
+  const list = state.messagesByRoom.get(roomId);
+  const nextReactions = Array.isArray(reactions) ? reactions : [];
+  let updatedMsg = null;
+  if (list) {
+    const msg = list.find((m) => m.id === messageId);
+    if (msg) {
+      msg.reactions = nextReactions;
+      updatedMsg = msg;
+      upsertCachedMessage(roomId, msg);
+    }
+  }
+  if (state.view === "chat" && state.activeRoomId === roomId) {
+    const rowEl = els["messages-list"]?.querySelector(`[data-msg-id="${CSS.escape(messageId)}"]`);
+    if (rowEl && updatedMsg) {
+      updateReactionsInPlace(rowEl, updatedMsg, state.me?.id || "owner", (mid, em) =>
+        handleToggleReaction(roomId, mid, em)
+      );
+    }
+  }
+}
+
+async function handleToggleReaction(roomId, messageId, emoji) {
+  if (!roomId || !messageId || !emoji) return;
+  try {
+    const res = await api.toggleReaction(roomId, messageId, emoji);
+    if (res && Array.isArray(res.reactions)) {
+      applyMessageReactions(roomId, messageId, res.reactions);
+    }
+  } catch (err) {
+    showToast(err?.code === "message_retracted" ? "消息已撤回，无法回应" : `回应失败：${err?.code || err?.message || err}`);
+  }
+}
+
+async function handlePoke(targetId, { wakeAgent = false } = {}) {
+  const roomId = state.activeRoomId;
+  const room = getRoom(roomId);
+  if (!roomId || !room) return;
+  const resolvedTarget = targetId || (room.kind === "dm" ? room.peer_id : "");
+  if (!resolvedTarget || resolvedTarget === state.me?.id) return;
+  triggerAvatarBounce(resolvedTarget);
+  try {
+    await api.poke(roomId, { targetId: resolvedTarget, wakeAgent });
+  } catch (err) {
+    if (err?.status === 429) {
+      showToast("戳太快啦，先歇一会儿喵");
+    } else {
+      showToast(`戳一戳失败：${err?.code || err?.message || err}`);
+    }
+  }
+}
+
+function getValidRecentStickers() {
+  const packs = state.stickers || [];
+  if (!packs.length || !Array.isArray(state.recentStickers) || !state.recentStickers.length) {
+    return [];
+  }
+  const index = new Map();
+  for (const pack of packs) {
+    for (const item of pack.items || []) {
+      index.set(`${pack.id}::${item.file}`, { pack: pack.id, item });
+    }
+  }
+  const valid = [];
+  for (const rec of state.recentStickers) {
+    if (!rec || !rec.pack || !rec.file) continue;
+    const hit = index.get(`${rec.pack}::${rec.file}`);
+    if (hit) valid.push(hit);
+  }
+  return valid;
+}
+
+function recordRecentSticker(packId, item) {
+  if (!packId || !item?.file) return;
+  const key = `${packId}::${item.file}`;
+  const current = Array.isArray(state.recentStickers) ? state.recentStickers : [];
+  const filtered = current.filter((r) => `${r.pack}::${r.file}` !== key);
+  filtered.unshift({
+    pack: packId,
+    id: item.id || item.file,
+    file: item.file,
+    label: item.label || item.id || "",
+    last_used_at: Date.now(),
+  });
+  state.recentStickers = filtered.slice(0, MAX_RECENT_STICKERS);
+  setMeta("recent_stickers", state.recentStickers);
+}
+
+// ---------------------------------------------------------------------------
 // M6-B: Long-press / context menu, retract & forward (T6.2)
 // ---------------------------------------------------------------------------
 
 function openMsgMenu(msg) {
   if (!msg || msg.retracted || msg._optimistic || !els["msg-menu"]) return;
   state.menuMessage = msg;
+  const roomId = state.activeRoomId;
+  const room = getRoom(roomId);
   els["msg-menu-preview"].textContent = summarizeParts(msg.parts) || "[消息]";
+
+  const rxWrap = els["msg-menu-reactions"];
+  if (rxWrap) {
+    rxWrap.replaceChildren();
+    const existing = Array.isArray(msg.reactions) ? msg.reactions : [];
+    const myId = state.me?.id || "owner";
+    for (const emoji of REACTION_EMOJIS) {
+      const hit = existing.find((r) => r && r.emoji === emoji);
+      const isActive = Boolean(hit && Array.isArray(hit.principal_ids) && hit.principal_ids.includes(myId));
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `menu-reaction-btn${isActive ? " is-active" : ""}`;
+      btn.textContent = emoji;
+      btn.setAttribute("aria-label", `回应 ${emoji}`);
+      btn.addEventListener("click", async () => {
+        closeMsgMenu();
+        await handleToggleReaction(roomId, msg.id, emoji);
+      });
+      rxWrap.appendChild(btn);
+    }
+  }
+
   const copyText = extractCopyableText(msg);
   els["btn-menu-copy"].hidden = !copyText;
+  if (els["btn-menu-bookmark-label"]) {
+    els["btn-menu-bookmark-label"].textContent = state.bookmarkedMsgIds.has(msg.id) ? "取消收藏" : "收藏消息";
+  }
   const isSelf = msg.sender_id === state.me?.id;
   els["btn-menu-retract"].hidden = !isSelf;
+
+  const pokeBtn = els["btn-menu-poke"];
+  const pokeWakeBtn = els["btn-menu-poke-wake"];
+  if (pokeBtn) pokeBtn.hidden = isSelf || msg.sender_kind === "system";
+  const senderMember =
+    room?.kind === "group" && Array.isArray(room.members)
+      ? room.members.find((m) => m?.id === msg.sender_id)
+      : room?.peer;
+  const isTargetAgent = !isSelf && (msg.sender_kind === "agent" || senderMember?.kind === "agent");
+  if (pokeWakeBtn) pokeWakeBtn.hidden = !isTargetAgent;
+
   const forwardable = buildForwardParts(msg).length > 0;
   els["btn-menu-forward"].hidden = !forwardable;
   els["msg-menu"].hidden = false;
@@ -2295,7 +2815,12 @@ async function handleImageFiles(fileList) {
       });
     } catch (err) {
       if (err.status === 413) {
-        showToast("图片超出大小上限");
+        const limitBytes = Number(err.payload?.max_upload_bytes) || 0;
+        showToast(
+          limitBytes > 0
+            ? `图片超出大小上限（当前上限 ${formatBytes(limitBytes)}）`
+            : "图片超出大小上限"
+        );
       } else {
         const previewUrl = URL.createObjectURL(file);
         await queueFailedUpload(roomId, {
@@ -2340,7 +2865,12 @@ async function handleGenericFiles(fileList) {
       });
     } catch (err) {
       if (err.status === 413) {
-        showToast("文件超出大小上限");
+        const limitBytes = Number(err.payload?.max_upload_bytes) || 0;
+        showToast(
+          limitBytes > 0
+            ? `文件超出大小上限（当前上限 ${formatBytes(limitBytes)}）`
+            : "文件超出大小上限"
+        );
       } else {
         await queueFailedUpload(roomId, {
           kind: "file",
@@ -2361,9 +2891,13 @@ async function handleGenericFiles(fileList) {
   }
 }
 
-// Stickers (T2.6)
+// Stickers (T2.6 + Wave 1 recent tab)
 async function ensureStickersLoaded() {
   if (state.stickers !== null) {
+    if (!state.activeStickerPack) {
+      state.activeStickerPack =
+        getValidRecentStickers().length > 0 ? RECENT_STICKERS_TAB_ID : state.stickers[0]?.id || null;
+    }
     renderStickerDrawer();
     return;
   }
@@ -2374,9 +2908,16 @@ async function ensureStickersLoaded() {
   els["sticker-grid"].appendChild(loading);
 
   try {
-    const data = await api.listStickers();
+    const [data, cachedRecent] = await Promise.all([
+      api.listStickers(),
+      getMeta("recent_stickers").catch(() => null),
+    ]);
+    if (Array.isArray(cachedRecent) && !state.recentStickers.length) {
+      state.recentStickers = cachedRecent;
+    }
     state.stickers = Array.isArray(data.packs) ? data.packs : [];
-    state.activeStickerPack = state.stickers[0]?.id || null;
+    state.activeStickerPack =
+      getValidRecentStickers().length > 0 ? RECENT_STICKERS_TAB_ID : state.stickers[0]?.id || null;
     setMeta("stickers", state.stickers);
   } catch {
     state.stickers = [];
@@ -2400,10 +2941,27 @@ function renderStickerDrawer() {
     return;
   }
 
+  const recentEntries = getValidRecentStickers();
+  const showingRecent =
+    state.activeStickerPack === RECENT_STICKERS_TAB_ID ||
+    (!state.activeStickerPack && recentEntries.length > 0);
+
+  if (recentEntries.length > 0) {
+    const recentTab = document.createElement("button");
+    recentTab.type = "button";
+    recentTab.className = `sticker-tab${showingRecent ? " is-active" : ""}`;
+    recentTab.textContent = `最近 (${recentEntries.length})`;
+    recentTab.addEventListener("click", () => {
+      state.activeStickerPack = RECENT_STICKERS_TAB_ID;
+      renderStickerDrawer();
+    });
+    tabsEl.appendChild(recentTab);
+  }
+
   for (const pack of packs) {
     const tab = document.createElement("button");
     tab.type = "button";
-    tab.className = `sticker-tab${pack.id === state.activeStickerPack ? " is-active" : ""}`;
+    tab.className = `sticker-tab${!showingRecent && pack.id === state.activeStickerPack ? " is-active" : ""}`;
     tab.textContent = `${pack.name || pack.id} (${pack.count ?? pack.items?.length ?? 0})`;
     tab.addEventListener("click", () => {
       state.activeStickerPack = pack.id;
@@ -2412,9 +2970,14 @@ function renderStickerDrawer() {
     tabsEl.appendChild(tab);
   }
 
-  const active = packs.find((p) => p.id === state.activeStickerPack) || packs[0];
-  const items = active?.items || [];
-  if (!items.length) {
+  const entriesToRender = showingRecent && recentEntries.length > 0
+    ? recentEntries
+    : ((packs.find((p) => p.id === state.activeStickerPack) || packs[0])?.items || []).map((item) => ({
+        pack: (packs.find((p) => p.id === state.activeStickerPack) || packs[0]).id,
+        item,
+      }));
+
+  if (!entriesToRender.length) {
     const empty = document.createElement("div");
     empty.className = "sticker-empty";
     empty.textContent = "当前贴纸包为空";
@@ -2422,7 +2985,7 @@ function renderStickerDrawer() {
     return;
   }
 
-  for (const item of items) {
+  for (const { pack: packId, item } of entriesToRender) {
     const cell = document.createElement("button");
     cell.type = "button";
     cell.className = "sticker-cell";
@@ -2431,7 +2994,7 @@ function renderStickerDrawer() {
     img.loading = "lazy";
     img.decoding = "async";
     img.alt = item.label || item.id || "贴纸";
-    const path = api.stickerPath(active.id, item.file);
+    const path = api.stickerPath(packId, item.file);
     api.resolveMediaUrl(path).then(
       (url) => {
         img.src = url;
@@ -2447,11 +3010,12 @@ function renderStickerDrawer() {
 
     cell.append(img, label);
     cell.addEventListener("click", async () => {
+      recordRecentSticker(packId, item);
       closeDrawers();
       await sendParts([
         {
           type: "sticker",
-          pack: active.id,
+          pack: packId,
           id: item.id || item.file,
           file: item.file,
           label: item.label || item.id || "",
@@ -2464,12 +3028,25 @@ function renderStickerDrawer() {
 
 // Lightbox (T2.4)
 function openLightbox(url, name, downloadPath) {
+  const safeName = name || "image";
   els["lightbox-name"].textContent = name || "图片预览";
   els["lightbox-img"].src = url;
   els["lightbox-img"].classList.remove("is-zoomed");
   const dl = els["lightbox-download"];
   dl.href = api.useCookie && downloadPath ? api.buildUrl(downloadPath) : url;
-  dl.download = name || "image";
+  dl.download = safeName;
+  dl.onclick = (ev) => {
+    if (downloadPath) {
+      ev.preventDefault();
+      runDownloadWithFeedback(dl, {
+        path: downloadPath,
+        filename: safeName,
+        api,
+        onToast: (msg) => showToast(msg),
+        compact: true,
+      });
+    }
+  };
   els["lightbox"].hidden = false;
 }
 
@@ -2695,6 +3272,19 @@ const ws = new WsClient(api, {
         if (event.source === "job_done" || (stored.sender_kind === "system" && event.force_notify)) {
           refreshPendingItems({ render: els["pending-sheet"] && !els["pending-sheet"].hidden });
         }
+        if (event.source === "poke" && event.poke_meta?.target_id) {
+          const isIncomingPoke =
+            event.poke_meta.actor_id !== state.me?.id &&
+            event.poke_meta.target_id === state.me?.id;
+          const viewingRoom = state.view === "chat" && state.activeRoomId === roomId;
+          if (viewingRoom) {
+            triggerAvatarBounce(event.poke_meta.target_id, {
+              vibrate: event.poke_meta.actor_id !== state.me?.id,
+            });
+          } else if (isIncomingPoke && document.visibilityState === "visible") {
+            triggerHaptic(36);
+          }
+        }
         const room = getRoom(roomId);
         if (room) {
           room.last_seq = Math.max(Number(room.last_seq) || 0, Number(stored.seq) || 0);
@@ -2740,6 +3330,13 @@ const ws = new WsClient(api, {
         }
         if (state.view === "chat" && state.activeRoomId === msg.room_id) {
           appendOrPatchMessageEl(msg.room_id, stored);
+        }
+        break;
+      }
+
+      case "message.reactions.updated": {
+        if (event.room_id && event.message_id) {
+          applyMessageReactions(event.room_id, event.message_id, event.reactions);
         }
         break;
       }
@@ -2868,6 +3465,52 @@ const ws = new WsClient(api, {
         break;
       }
 
+      case "moment.created": {
+        const m = event.moment;
+        if (m && m.id) {
+          momentsCache = [m, ...momentsCache.filter((x) => x.id !== m.id)];
+          const isOpen = els["moments-sheet"] && !els["moments-sheet"].hidden;
+          if (isOpen) {
+            markMomentsSeenNow();
+            renderMomentsList();
+          } else if (m.author_id !== state.me?.id && els["moments-badge"]) {
+            els["moments-badge"].hidden = false;
+          }
+        }
+        break;
+      }
+
+      case "moment.updated": {
+        const mid = event.moment_id;
+        const target = momentsCache.find((x) => x.id === mid);
+        if (target) {
+          if (Array.isArray(event.likes)) {
+            target.likes = event.likes;
+            target.like_count = event.likes.length;
+            target.liked_by_me = event.likes.some((l) => l.principal_id === state.me?.id);
+          }
+          if (event.comment && event.comment.id) {
+            const list = Array.isArray(target.comments) ? target.comments : [];
+            if (!list.some((c) => c.id === event.comment.id)) {
+              target.comments = [...list, event.comment];
+            }
+          }
+          if (els["moments-sheet"] && !els["moments-sheet"].hidden) {
+            renderMomentsList();
+          }
+        }
+        break;
+      }
+
+      case "moment.deleted": {
+        const mid = event.moment_id;
+        momentsCache = momentsCache.filter((x) => x.id !== mid);
+        if (els["moments-sheet"] && !els["moments-sheet"].hidden) {
+          renderMomentsList();
+        }
+        break;
+      }
+
       case "read.updated": {
         if (event.principal_id === state.me?.id) {
           const room = getRoom(event.room_id);
@@ -2923,14 +3566,26 @@ async function refreshAgentsSummaryCard() {
     const nameEl = document.createElement("span");
     nameEl.className = "group-member-name";
     nameEl.textContent = agent.display_name || agent.id;
+    if (agent.role === "bot") {
+      const botTag = document.createElement("span");
+      botTag.className = "bot-role-badge";
+      botTag.textContent = "BOT";
+      nameEl.appendChild(botTag);
+    }
     const idEl = document.createElement("span");
     idEl.className = "group-member-id";
-    idEl.textContent = agent.id;
+    const cmdCount = Array.isArray(agent.commands) ? agent.commands.length : 0;
+    idEl.textContent = cmdCount > 0 ? `${agent.id} · ${cmdCount} 个命令` : agent.id;
     info.append(nameEl, idEl);
     const badge = document.createElement("span");
-    badge.className = agent.online ? "tag tag-success" : "tag tag-muted";
-    badge.textContent = agent.online ? "在线" : "离线";
-    li.append(info, badge);
+    badge.className = agent.enabled === false ? "tag tag-muted" : (agent.online ? "tag tag-success" : "tag tag-muted");
+    badge.textContent = agent.enabled === false ? "已停用" : (agent.online ? "在线" : "离线");
+    const manageBtn = document.createElement("button");
+    manageBtn.type = "button";
+    manageBtn.className = "btn btn-secondary btn-sm";
+    manageBtn.textContent = "管理";
+    manageBtn.addEventListener("click", () => openEditAgentSheet(agent));
+    li.append(info, badge, manageBtn);
     listEl.appendChild(li);
   }
 }
@@ -3107,9 +3762,184 @@ function openCreateAgentSheet() {
   els["create-agent-sheet"].hidden = false;
 }
 
+let editingAgentId = null;
+
+function openEditAgentSheet(agent) {
+  if (!els["edit-agent-sheet"] || !agent?.id) return;
+  editingAgentId = agent.id;
+  if (els["edit-agent-title"]) {
+    els["edit-agent-title"].textContent = agent.role === "bot" ? "管理功能 Bot" : "管理 AI 伙伴";
+  }
+  if (els["edit-agent-id-label"]) els["edit-agent-id-label"].textContent = `ID：${agent.id}`;
+  if (els["edit-agent-name"]) els["edit-agent-name"].value = agent.display_name || "";
+  if (els["edit-agent-emoji"]) els["edit-agent-emoji"].value = agent.avatar_emoji || "";
+  if (els["edit-agent-desc"]) els["edit-agent-desc"].value = agent.description || "";
+  if (els["edit-agent-enabled"]) els["edit-agent-enabled"].checked = agent.enabled !== false;
+  const roleVal = agent.role === "bot" ? "bot" : "agent";
+  const radio = els["edit-agent-form"]?.querySelector(`input[name="edit-agent-role"][value="${roleVal}"]`);
+  if (radio) radio.checked = true;
+  if (els["edit-agent-cmds-box"]) {
+    const cmds = Array.isArray(agent.commands) ? agent.commands : [];
+    if (cmds.length) {
+      els["edit-agent-cmds-box"].textContent = `已注册命令：${cmds.map((c) => `/${c.name}`).join("、")}`;
+      els["edit-agent-cmds-box"].hidden = false;
+    } else {
+      els["edit-agent-cmds-box"].hidden = true;
+    }
+  }
+  if (els["edit-agent-token-box"]) els["edit-agent-token-box"].hidden = true;
+  els["edit-agent-sheet"].hidden = false;
+}
+
+function closeEditAgentSheet() {
+  editingAgentId = null;
+  if (els["edit-agent-sheet"]) els["edit-agent-sheet"].hidden = true;
+}
+
 let pendingPollTimer = null;
+let pendingTickTimer = null;
 let pendingLastJobs = [];
 let pendingLastReminders = [];
+
+function getLiveJobElapsedSec(job) {
+  const base = Number(job?.elapsed_s) || 0;
+  const fetchedAt = Number(job?._fetchedAt) || 0;
+  if (!fetchedAt) return base;
+  const delta = Math.max(0, (Date.now() - fetchedAt) / 1000);
+  return base + delta;
+}
+
+function formatJobMetaText(job) {
+  const stateLabel = job.state === "starting" ? "启动中" : "运行中";
+  const elapsedStr = formatPendingDuration(getLiveJobElapsedSec(job));
+  const limitStr = Number(job.timeout_seconds) > 0 ? ` / ${formatPendingDuration(job.timeout_seconds)}` : "";
+  const who = job.agent_display_name || job.agent_id || "";
+  return [who, stateLabel, `${elapsedStr}${limitStr}`].filter(Boolean).join(" · ");
+}
+
+function getRoomShortLabel(room) {
+  if (!room) return "未知房间";
+  if (room.kind === "group") return room.name || "群聊";
+  return room.peer?.display_name || room.peer_id || "私聊";
+}
+
+function getRoomAgentMembers(room) {
+  if (!room) return [];
+  if (room.kind === "group") {
+    return (Array.isArray(room.members) ? room.members : []).filter(
+      (m) => m && m.kind === "agent" && m.enabled !== false && m.enabled !== 0
+    );
+  }
+  if (room.peer && room.peer.kind === "agent") return [room.peer];
+  if (room.peer_id) return [{ id: room.peer_id, display_name: room.peer?.display_name || room.peer_id, kind: "agent" }];
+  return [];
+}
+
+let pendingSelectedTargetIds = new Set(); // empty = all agents in room
+
+function syncPendingRemRoomOptions(preferredRoomId = null) {
+  const select = els["pending-rem-room"];
+  if (!select) return;
+  const current = preferredRoomId || select.value || state.activeRoomId || state.rooms[0]?.id || "";
+  select.textContent = "";
+  for (const r of state.rooms) {
+    const opt = document.createElement("option");
+    opt.value = r.id;
+    const label = getRoomShortLabel(r);
+    opt.textContent = r.kind === "group" ? `${label}（群聊）` : label;
+    select.appendChild(opt);
+  }
+  if (current && state.rooms.some((r) => r.id === current)) {
+    select.value = current;
+  } else if (state.rooms[0]?.id) {
+    select.value = state.rooms[0].id;
+  }
+  renderPendingRemTargets();
+}
+
+function renderPendingRemTargets() {
+  const wrap = els["pending-rem-targets-wrap"];
+  const box = els["pending-rem-targets"];
+  if (!wrap || !box) return;
+  const room = getRoom(els["pending-rem-room"]?.value || "");
+  const wake = Boolean(els["pending-rem-wake"]?.checked);
+  const agents = getRoomAgentMembers(room);
+  const showGroupTargets = Boolean(wake && room?.kind === "group" && agents.length > 0);
+  wrap.hidden = !showGroupTargets;
+  if (!showGroupTargets) {
+    pendingSelectedTargetIds.clear();
+    box.textContent = "";
+    return;
+  }
+  for (const id of Array.from(pendingSelectedTargetIds)) {
+    if (!agents.some((a) => a.id === id)) pendingSelectedTargetIds.delete(id);
+  }
+  box.textContent = "";
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = `btn-chip${pendingSelectedTargetIds.size === 0 ? " is-active" : ""}`;
+  allBtn.textContent = "全部 Agent";
+  allBtn.addEventListener("click", () => {
+    pendingSelectedTargetIds.clear();
+    renderPendingRemTargets();
+  });
+  box.appendChild(allBtn);
+  for (const ag of agents) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isSel = pendingSelectedTargetIds.has(ag.id);
+    btn.className = `btn-chip${isSel ? " is-active" : ""}`;
+    btn.textContent = ag.display_name || ag.id;
+    btn.addEventListener("click", () => {
+      if (pendingSelectedTargetIds.has(ag.id)) {
+        pendingSelectedTargetIds.delete(ag.id);
+      } else {
+        pendingSelectedTargetIds.add(ag.id);
+      }
+      renderPendingRemTargets();
+    });
+    box.appendChild(btn);
+  }
+}
+
+function formatReminderMetaText(rem) {
+  const room = getRoom(rem.room_id);
+  const roomLabel = room ? getRoomShortLabel(room) : "";
+  let wakeTag = "";
+  if (rem.notify_agent) {
+    if (room?.kind === "group") {
+      if (Array.isArray(rem.target_agent_ids) && rem.target_agent_ids.length > 0) {
+        const names = rem.target_agent_ids.map((id) => getSenderDisplayName(room, id));
+        wakeTag = `叫醒 ${names.join("、")}`;
+      } else {
+        wakeTag = "叫醒全部 Agent";
+      }
+    } else {
+      wakeTag = roomLabel ? `叫醒 ${roomLabel}` : "会叫醒 Agent";
+    }
+  }
+  return [roomLabel, formatPendingTrigger(rem.trigger_at_ms), wakeTag].filter(Boolean).join(" · ");
+}
+
+function tickPendingSheetClocks() {
+  if (!els["pending-sheet"] || els["pending-sheet"].hidden) return;
+  const jobMetaNodes = els["pending-jobs-list"]?.querySelectorAll("[data-job-meta-id]");
+  if (jobMetaNodes) {
+    for (const node of jobMetaNodes) {
+      const jid = node.getAttribute("data-job-meta-id");
+      const job = pendingLastJobs.find((j) => j.job_id === jid);
+      if (job) node.textContent = formatJobMetaText(job);
+    }
+  }
+  const remMetaNodes = els["pending-reminders-list"]?.querySelectorAll("[data-rem-meta-id]");
+  if (remMetaNodes) {
+    for (const node of remMetaNodes) {
+      const rid = node.getAttribute("data-rem-meta-id");
+      const rem = pendingLastReminders.find((r) => String(r.id) === rid);
+      if (rem) node.textContent = formatReminderMetaText(rem);
+    }
+  }
+}
 
 function formatPendingDuration(sec) {
   const s = Math.max(0, Math.round(Number(sec) || 0));
@@ -3163,6 +3993,16 @@ function renderPendingSheet(jobs, reminders) {
   const remCount = els["pending-reminders-count"];
   if (!jobsList || !remList) return;
 
+  const tailScrollState = new Map();
+  if (jobsList.children.length) {
+    for (const pre of jobsList.querySelectorAll("pre.pending-job-tail[data-tail-job-id]")) {
+      const jid = pre.getAttribute("data-tail-job-id");
+      if (!jid) continue;
+      const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 8;
+      tailScrollState.set(jid, { top: pre.scrollTop, atBottom });
+    }
+  }
+
   if (jobsCount) jobsCount.textContent = String(jobs.length);
   if (remCount) remCount.textContent = String(reminders.length);
   jobsList.textContent = "";
@@ -3174,7 +4014,10 @@ function renderPendingSheet(jobs, reminders) {
     if (jobsEmpty) jobsEmpty.hidden = true;
     for (const job of jobs) {
       const li = document.createElement("li");
-      li.className = "pending-item";
+      li.className = "pending-item pending-job-item";
+
+      const topRow = document.createElement("div");
+      topRow.className = "pending-job-top";
 
       const main = document.createElement("div");
       main.className = "pending-item-main";
@@ -3184,13 +4027,25 @@ function renderPendingSheet(jobs, reminders) {
 
       const meta = document.createElement("div");
       meta.className = "pending-item-meta";
-      const stateLabel = job.state === "starting" ? "启动中" : "运行中";
-      const elapsedStr = formatPendingDuration(job.elapsed_s);
-      const limitStr = Number(job.timeout_seconds) > 0 ? ` / ${formatPendingDuration(job.timeout_seconds)}` : "";
-      const who = job.agent_display_name || job.agent_id || "";
-      meta.textContent = [who, stateLabel, `${elapsedStr}${limitStr}`].filter(Boolean).join(" · ");
-
+      meta.setAttribute("data-job-meta-id", job.job_id);
+      meta.textContent = formatJobMetaText(job);
       main.append(title, meta);
+
+      const isExpanded = state.expandedJobIds.has(job.job_id);
+      const logBtn = document.createElement("button");
+      logBtn.type = "button";
+      logBtn.className = "btn btn-secondary btn-sm pending-cancel-btn";
+      logBtn.textContent = isExpanded ? "收起" : "日志";
+      logBtn.addEventListener("click", async () => {
+        if (state.expandedJobIds.has(job.job_id)) {
+          state.expandedJobIds.delete(job.job_id);
+          renderPendingSheet(pendingLastJobs, pendingLastReminders);
+          return;
+        }
+        state.expandedJobIds.add(job.job_id);
+        renderPendingSheet(pendingLastJobs, pendingLastReminders);
+        await fetchJobTailIntoCache(job.job_id, { rerender: true });
+      });
 
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
@@ -3201,6 +4056,8 @@ function renderPendingSheet(jobs, reminders) {
         cancelBtn.disabled = true;
         try {
           await api.cancelJob(job.job_id);
+          state.expandedJobIds.delete(job.job_id);
+          state.jobTailCache.delete(job.job_id);
           showToast("已发送取消请求");
           await refreshPendingItems({ render: true });
         } catch (err) {
@@ -3209,7 +4066,25 @@ function renderPendingSheet(jobs, reminders) {
         }
       });
 
-      li.append(main, cancelBtn);
+      topRow.append(main, logBtn, cancelBtn);
+      li.appendChild(topRow);
+
+      if (isExpanded) {
+        const tailPre = document.createElement("pre");
+        tailPre.className = "pending-job-tail";
+        tailPre.setAttribute("data-tail-job-id", job.job_id);
+        const cached = state.jobTailCache.get(job.job_id);
+        tailPre.textContent = cached
+          ? (cached.text && cached.text.trim() ? cached.text : "（暂无日志输出）")
+          : "加载最新 20 行脱敏日志…";
+        li.appendChild(tailPre);
+        const prevScroll = tailScrollState.get(job.job_id);
+        if (prevScroll) {
+          requestAnimationFrame(() => {
+            tailPre.scrollTop = prevScroll.atBottom ? tailPre.scrollHeight : prevScroll.top;
+          });
+        }
+      }
       jobsList.appendChild(li);
     }
   }
@@ -3230,8 +4105,8 @@ function renderPendingSheet(jobs, reminders) {
 
       const meta = document.createElement("div");
       meta.className = "pending-item-meta";
-      const notifyTag = rem.notify_agent ? " · 会叫醒 Agent" : "";
-      meta.textContent = `${formatPendingTrigger(rem.trigger_at_ms)}${notifyTag}`;
+      meta.setAttribute("data-rem-meta-id", String(rem.id));
+      meta.textContent = formatReminderMetaText(rem);
 
       main.append(title, meta);
 
@@ -3264,9 +4139,19 @@ async function refreshPendingItems({ render = false } = {}) {
       api.listJobs({ state: "active", limit: 30 }).catch(() => ({ jobs: [] })),
       api.listReminders({ status: "pending" }).catch(() => ({ reminders: [] })),
     ]);
-    pendingLastJobs = Array.isArray(jobsData?.jobs) ? jobsData.jobs : [];
+    const fetchedAt = Date.now();
+    pendingLastJobs = Array.isArray(jobsData?.jobs)
+      ? jobsData.jobs.map((j) => ({ ...j, _fetchedAt: fetchedAt }))
+      : [];
     pendingLastReminders = Array.isArray(remData?.reminders) ? remData.reminders : [];
     updatePendingBadge(pendingLastJobs.length, pendingLastReminders.length);
+    if (render && state.expandedJobIds.size > 0) {
+      await Promise.all(
+        Array.from(state.expandedJobIds)
+          .filter((jid) => pendingLastJobs.some((j) => j.job_id === jid))
+          .map((jid) => fetchJobTailIntoCache(jid, { rerender: false }))
+      );
+    }
     if (render) {
       renderPendingSheet(pendingLastJobs, pendingLastReminders);
     }
@@ -3282,10 +4167,14 @@ function openPendingSheet() {
   refreshPendingItems({ render: true });
   if (pendingPollTimer !== null) clearInterval(pendingPollTimer);
   pendingPollTimer = setInterval(() => {
-    if (els["pending-sheet"] && !els["pending-sheet"].hidden) {
+    if (els["pending-sheet"] && !els["pending-sheet"].hidden && document.visibilityState === "visible") {
       refreshPendingItems({ render: true });
     }
-  }, 5000);
+  }, 2500);
+  if (pendingTickTimer !== null) clearInterval(pendingTickTimer);
+  pendingTickTimer = setInterval(() => {
+    tickPendingSheetClocks();
+  }, 1000);
 }
 
 function closePendingSheet() {
@@ -3293,11 +4182,608 @@ function closePendingSheet() {
     clearInterval(pendingPollTimer);
     pendingPollTimer = null;
   }
+  if (pendingTickTimer !== null) {
+    clearInterval(pendingTickTimer);
+    pendingTickTimer = null;
+  }
   if (els["pending-sheet"]) els["pending-sheet"].hidden = true;
 }
 
 function closeCreateAgentSheet() {
   if (els["create-agent-sheet"]) els["create-agent-sheet"].hidden = true;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2: Job tail, Bookmarks, DND settings & Storage health / Backup / Export
+// ---------------------------------------------------------------------------
+
+async function fetchJobTailIntoCache(jobId, { rerender = false } = {}) {
+  try {
+    const res = await api.getJobTail(jobId, { lines: 20 });
+    state.jobTailCache.set(jobId, {
+      text: String(res?.text || ""),
+      size_bytes: Number(res?.size_bytes) || 0,
+      truncated: Boolean(res?.truncated),
+    });
+  } catch (err) {
+    state.jobTailCache.set(jobId, {
+      text: `读取日志失败：${err?.code || err?.message || "未知错误"}`,
+      size_bytes: 0,
+      truncated: false,
+    });
+  }
+  if (rerender && els["pending-sheet"] && !els["pending-sheet"].hidden) {
+    renderPendingSheet(pendingLastJobs, pendingLastReminders);
+  }
+}
+
+function toDatetimeLocalValue(ms) {
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+async function syncBookmarkedIds() {
+  if (state.offlineMode) return;
+  try {
+    const data = await api.listBookmarks({ category: "all", limit: 300 });
+    const list = Array.isArray(data?.bookmarks) ? data.bookmarks : [];
+    state.bookmarkedMsgIds = new Set(list.map((b) => b.message_id).filter(Boolean));
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function handleToggleBookmark(msg) {
+  const roomId = state.activeRoomId;
+  if (!roomId || !msg?.id) return;
+  try {
+    if (state.bookmarkedMsgIds.has(msg.id)) {
+      await api.removeBookmark(msg.id);
+      state.bookmarkedMsgIds.delete(msg.id);
+      showToast("已取消收藏");
+    } else {
+      await api.addBookmark(roomId, msg.id);
+      state.bookmarkedMsgIds.add(msg.id);
+      showToast("已加入收藏夹");
+    }
+  } catch (err) {
+    showToast(`操作失败：${err?.code || err?.message || err}`);
+  }
+}
+
+const BOOKMARK_CAT_LABELS = {
+  text: "文字",
+  image: "图片",
+  video: "视频",
+  file: "文件",
+  voice: "语音",
+  other: "其他",
+};
+
+async function renderBookmarksList() {
+  const listEl = els["bookmarks-list"];
+  const emptyEl = els["bookmarks-empty"];
+  if (!listEl || !emptyEl) return;
+  listEl.replaceChildren();
+  emptyEl.hidden = true;
+  const loading = document.createElement("li");
+  loading.className = "pending-empty";
+  loading.textContent = "加载收藏中…";
+  listEl.appendChild(loading);
+  try {
+    const data = await api.listBookmarks({ category: state.bookmarksCategory, limit: 100 });
+    const items = Array.isArray(data?.bookmarks) ? data.bookmarks : [];
+    if (state.bookmarksCategory === "all") {
+      state.bookmarkedMsgIds = new Set(items.map((b) => b.message_id).filter(Boolean));
+    }
+    listEl.replaceChildren();
+    if (!items.length) {
+      emptyEl.hidden = false;
+      return;
+    }
+    for (const item of items) {
+      const li = document.createElement("li");
+      li.className = "pending-item bookmark-item";
+
+      const mainBtn = document.createElement("button");
+      mainBtn.type = "button";
+      mainBtn.className = "bookmark-main-btn";
+      const title = document.createElement("div");
+      title.className = "pending-item-title";
+      title.textContent = item.retracted
+        ? "[原消息已撤回]"
+        : summarizeParts(item.parts) || "[消息]";
+      const meta = document.createElement("div");
+      meta.className = "pending-item-meta";
+      const catLabel = BOOKMARK_CAT_LABELS[item.category] || "消息";
+      meta.textContent = `${catLabel} · ${item.room_label || "会话"} · ${item.sender_display_name || item.sender_id} · ${formatTimeShort(item.message_created_at)}`;
+      mainBtn.append(title, meta);
+      mainBtn.addEventListener("click", async () => {
+        closeBookmarksSheet();
+        if (!getRoom(item.room_id)) {
+          showToast("原会话不可用");
+          return;
+        }
+        await openRoom(item.room_id);
+        await jumpToMessage(item.message_id, item.seq);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-outline btn-sm pending-cancel-btn";
+      delBtn.textContent = "移除";
+      delBtn.addEventListener("click", async () => {
+        try {
+          await api.removeBookmark(item.id);
+          state.bookmarkedMsgIds.delete(item.message_id);
+          showToast("已移除收藏");
+          await renderBookmarksList();
+        } catch (err) {
+          showToast(`移除失败：${err?.code || err?.message || err}`);
+        }
+      });
+
+      li.append(mainBtn, delBtn);
+      listEl.appendChild(li);
+    }
+  } catch (err) {
+    listEl.replaceChildren();
+    emptyEl.textContent = `加载失败：${err?.code || err?.message || err}`;
+    emptyEl.hidden = false;
+  }
+}
+
+function openBookmarksSheet() {
+  if (!els["bookmarks-sheet"]) return;
+  state.bookmarksCategory = "all";
+  els["bookmarks-filter-bar"]?.querySelectorAll("[data-bmk-cat]").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.getAttribute("data-bmk-cat") === "all");
+  });
+  els["bookmarks-sheet"].hidden = false;
+  renderBookmarksList();
+}
+
+function closeBookmarksSheet() {
+  if (els["bookmarks-sheet"]) els["bookmarks-sheet"].hidden = true;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3: Moments Feed (max 4 images, silent badge) & Weekly Recap Card
+// ---------------------------------------------------------------------------
+
+let momentsCache = [];
+let momentsPendingFiles = []; // Array<{ file, previewUrl }>
+let momentsLastSeenAt = 0;
+
+function markMomentsSeenNow() {
+  const newestTs = momentsCache.reduce((mx, m) => Math.max(mx, Number(m.created_at) || 0), 0);
+  momentsLastSeenAt = Math.max(Date.now(), newestTs);
+  setMeta("moments_last_seen_at", momentsLastSeenAt).catch(() => {});
+  if (els["moments-badge"]) els["moments-badge"].hidden = true;
+}
+
+function updateMomentsPickUi() {
+  if (els["moments-pick-label"]) {
+    els["moments-pick-label"].textContent = `配图 (${momentsPendingFiles.length}/4)`;
+  }
+  const box = els["moments-img-previews"];
+  if (!box) return;
+  box.textContent = "";
+  box.hidden = momentsPendingFiles.length === 0;
+  momentsPendingFiles.forEach((entry, idx) => {
+    const item = document.createElement("div");
+    item.className = "moments-preview-item";
+    const img = document.createElement("img");
+    img.src = entry.previewUrl;
+    img.alt = entry.file.name || "预览";
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "moments-preview-rm";
+    rm.textContent = "×";
+    rm.setAttribute("aria-label", "移除图片");
+    rm.addEventListener("click", () => {
+      try { URL.revokeObjectURL(entry.previewUrl); } catch { /* ignore */ }
+      momentsPendingFiles.splice(idx, 1);
+      updateMomentsPickUi();
+    });
+    item.append(img, rm);
+    box.appendChild(item);
+  });
+}
+
+function clearMomentsPendingFiles() {
+  for (const entry of momentsPendingFiles) {
+    try { URL.revokeObjectURL(entry.previewUrl); } catch { /* ignore */ }
+  }
+  momentsPendingFiles = [];
+  if (els["moments-file-input"]) els["moments-file-input"].value = "";
+  updateMomentsPickUi();
+}
+
+function formatMomentTime(tsMs) {
+  const ts = Number(tsMs) || 0;
+  if (!ts) return "";
+  const d = new Date(ts);
+  const diffMin = Math.floor((Date.now() - ts) / 60_000);
+  if (diffMin < 1) return "刚刚";
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `今天 ${hh}:${mm}`;
+  return `${d.getMonth() + 1}-${d.getDate()} ${hh}:${mm}`;
+}
+
+function renderMomentsList() {
+  const listEl = els["moments-list"];
+  const emptyEl = els["moments-empty"];
+  if (!listEl) return;
+  listEl.textContent = "";
+  if (!momentsCache.length) {
+    if (emptyEl) emptyEl.hidden = false;
+    return;
+  }
+  if (emptyEl) emptyEl.hidden = true;
+
+  for (const m of momentsCache) {
+    const card = document.createElement("article");
+    card.className = "moment-card";
+    card.setAttribute("data-moment-id", m.id);
+
+    const head = document.createElement("div");
+    head.className = "moment-head";
+    const avatar = createAvatarEl(
+      {
+        id: m.author_id,
+        kind: m.author_kind,
+        display_name: m.author_display_name,
+        avatar_asset_id: m.author_avatar_asset_id,
+        avatar_emoji: m.author_avatar_emoji,
+      },
+      api,
+      { small: true }
+    );
+    const headMain = document.createElement("div");
+    headMain.className = "moment-head-main";
+    const author = document.createElement("div");
+    author.className = "moment-author";
+    author.textContent = m.author_display_name || m.author_id;
+    const timeEl = document.createElement("div");
+    timeEl.className = "moment-time";
+    timeEl.textContent = formatMomentTime(m.created_at);
+    headMain.append(author, timeEl);
+    head.append(avatar, headMain);
+
+    if (m.author_id === state.me?.id || state.me?.kind === "human") {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-outline btn-sm";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", async () => {
+        if (!window.confirm("确定删除这条说说吗？")) return;
+        try {
+          await api.deleteMoment(m.id);
+          momentsCache = momentsCache.filter((x) => x.id !== m.id);
+          renderMomentsList();
+          showToast("已删除说说");
+        } catch (err) {
+          showToast(`删除失败：${err?.code || err?.message || err}`);
+        }
+      });
+      head.appendChild(delBtn);
+    }
+    card.appendChild(head);
+
+    if (m.text) {
+      const textEl = document.createElement("div");
+      textEl.className = "moment-text";
+      textEl.textContent = m.text;
+      card.appendChild(textEl);
+    }
+
+    const imgs = Array.isArray(m.images) ? m.images.slice(0, 4) : [];
+    if (imgs.length) {
+      const grid = document.createElement("div");
+      grid.className = `moment-imgs count-${imgs.length}`;
+      for (const im of imgs) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "moment-img-btn";
+        const imgEl = document.createElement("img");
+        imgEl.alt = "说说配图";
+        imgEl.loading = "lazy";
+        btn.appendChild(imgEl);
+        const path = api.assetPath(im.asset_id);
+        api.resolveMediaUrl(path).then((url) => {
+          imgEl.src = url;
+          btn.addEventListener("click", () => openLightbox(url, "说说配图", path));
+        }).catch(() => {});
+        grid.appendChild(btn);
+      }
+      card.appendChild(grid);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "moment-actions";
+    const likeBtn = document.createElement("button");
+    likeBtn.type = "button";
+    likeBtn.className = `moment-like-btn${m.liked_by_me ? " is-liked" : ""}`;
+    likeBtn.textContent = `${m.liked_by_me ? "❤️" : "🤍"} ${Number(m.like_count) || 0}`;
+    likeBtn.addEventListener("click", async () => {
+      try {
+        const res = await api.toggleMomentLike(m.id);
+        m.liked_by_me = Boolean(res?.liked);
+        m.likes = Array.isArray(res?.likes) ? res.likes : [];
+        m.like_count = m.likes.length;
+        renderMomentsList();
+      } catch (err) {
+        showToast(`点赞失败：${err?.code || err?.message || err}`);
+      }
+    });
+    actions.appendChild(likeBtn);
+
+    if (Array.isArray(m.likes) && m.likes.length > 0) {
+      const likesNames = document.createElement("span");
+      likesNames.className = "moment-likes-names";
+      likesNames.textContent = m.likes.map((l) => l.display_name || l.principal_id).join("、");
+      actions.appendChild(likesNames);
+    }
+    card.appendChild(actions);
+
+    const comments = Array.isArray(m.comments) ? m.comments : [];
+    if (comments.length) {
+      const cBox = document.createElement("div");
+      cBox.className = "moment-comments";
+      for (const c of comments) {
+        const row = document.createElement("div");
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "moment-comment-author";
+        nameSpan.textContent = `${c.author_display_name || c.author_id}：`;
+        const bodySpan = document.createElement("span");
+        bodySpan.textContent = c.text;
+        row.append(nameSpan, bodySpan);
+        cBox.appendChild(row);
+      }
+      card.appendChild(cBox);
+    }
+
+    const cForm = document.createElement("form");
+    cForm.className = "moment-comment-form";
+    const cInput = document.createElement("input");
+    cInput.type = "text";
+    cInput.className = "input moment-comment-input";
+    cInput.maxLength = 500;
+    cInput.placeholder = "留一句话评论（不会唤醒 Agent）…";
+    const cSubmit = document.createElement("button");
+    cSubmit.type = "submit";
+    cSubmit.className = "btn btn-secondary btn-sm";
+    cSubmit.textContent = "评论";
+    cForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const val = cInput.value.trim();
+      if (!val) return;
+      cSubmit.disabled = true;
+      try {
+        const res = await api.addMomentComment(m.id, val);
+        if (res?.comment) {
+          const list = Array.isArray(m.comments) ? m.comments : [];
+          if (!list.some((c) => c.id === res.comment.id)) {
+            m.comments = [...list, res.comment];
+          }
+          renderMomentsList();
+        }
+      } catch (err) {
+        cSubmit.disabled = false;
+        showToast(`评论失败：${err?.code || err?.message || err}`);
+      }
+    });
+    cForm.append(cInput, cSubmit);
+    card.appendChild(cForm);
+
+    listEl.appendChild(card);
+  }
+}
+
+async function refreshMoments({ markSeen = false } = {}) {
+  if (state.offlineMode) return;
+  try {
+    const res = await api.listMoments({ limit: 30 });
+    momentsCache = Array.isArray(res?.moments) ? res.moments : [];
+    if (markSeen) {
+      markMomentsSeenNow();
+    } else if (els["moments-badge"]) {
+      const seen = momentsLastSeenAt || Number(await getMeta("moments_last_seen_at")) || 0;
+      momentsLastSeenAt = seen;
+      const hasUnread = momentsCache.some(
+        (m) => m.author_id !== state.me?.id && Number(m.created_at) > seen
+      );
+      els["moments-badge"].hidden = !hasUnread;
+    }
+    if (els["moments-sheet"] && !els["moments-sheet"].hidden) {
+      renderMomentsList();
+    }
+  } catch {
+    // Best-effort silent refresh
+  }
+}
+
+function openMomentsSheet() {
+  if (!els["moments-sheet"]) return;
+  els["moments-sheet"].hidden = false;
+  renderMomentsList();
+  refreshMoments({ markSeen: true });
+}
+
+function closeMomentsSheet() {
+  if (els["moments-sheet"]) els["moments-sheet"].hidden = true;
+}
+
+async function refreshWeeklyStatsCard() {
+  const box = els["weekly-stats-body"];
+  if (!box || state.offlineMode) return;
+  try {
+    const stats = await api.getWeeklyStats({ days: 7 });
+    box.textContent = "";
+
+    const kpiGrid = document.createElement("div");
+    kpiGrid.className = "weekly-kpi-grid";
+    const kpis = [
+      { num: Number(stats?.total_messages) || 0, label: "本周消息" },
+      { num: Number(stats?.jobs?.total) || 0, label: "后台任务" },
+      { num: Number(stats?.moments_count) || 0, label: "小窝说说" },
+    ];
+    for (const k of kpis) {
+      const cell = document.createElement("div");
+      cell.className = "weekly-kpi";
+      const n = document.createElement("div");
+      n.className = "weekly-kpi-num";
+      n.textContent = String(k.num);
+      const l = document.createElement("div");
+      l.className = "weekly-kpi-label";
+      l.textContent = k.label;
+      cell.append(n, l);
+      kpiGrid.appendChild(cell);
+    }
+    box.appendChild(kpiGrid);
+
+    const senders = Array.isArray(stats?.by_sender) ? stats.by_sender.slice(0, 4) : [];
+    const totalSender = Math.max(1, senders.reduce((s, x) => s + (Number(x.count) || 0), 0));
+    if (senders.length) {
+      const bars = document.createElement("div");
+      bars.className = "weekly-bars";
+      for (const s of senders) {
+        const row = document.createElement("div");
+        row.className = "weekly-bar-row";
+        const head = document.createElement("div");
+        head.className = "weekly-bar-head";
+        const name = document.createElement("span");
+        name.textContent = s.display_name || s.principal_id;
+        const cnt = document.createElement("span");
+        cnt.textContent = `${s.count} 句`;
+        head.append(name, cnt);
+        const track = document.createElement("div");
+        track.className = "weekly-bar-track";
+        const fill = document.createElement("div");
+        fill.className = "weekly-bar-fill";
+        fill.style.width = `${Math.max(4, Math.round(((Number(s.count) || 0) / totalSender) * 100))}%`;
+        track.appendChild(fill);
+        row.append(head, track);
+        bars.appendChild(row);
+      }
+      box.appendChild(bars);
+    }
+
+    if (stats?.top_room) {
+      const roomLine = document.createElement("div");
+      roomLine.className = "muted-text";
+      roomLine.style.fontSize = "12px";
+      roomLine.textContent = `最活跃小窝：${stats.top_room.label}（${stats.top_room.count} 句）`;
+      box.appendChild(roomLine);
+    }
+
+    const stickers = Array.isArray(stats?.top_stickers) ? stats.top_stickers : [];
+    if (stickers.length) {
+      const label = document.createElement("div");
+      label.className = "muted-text";
+      label.style.fontSize = "12px";
+      label.textContent = "本周最爱表情包";
+      const wrap = document.createElement("div");
+      wrap.className = "weekly-stickers";
+      for (const st of stickers) {
+        const pill = document.createElement("span");
+        pill.className = "weekly-sticker-pill";
+        pill.textContent = `${st.label} ×${st.count}`;
+        wrap.appendChild(pill);
+      }
+      box.append(label, wrap);
+    }
+
+    if (!Number(stats?.total_messages) && !Number(stats?.jobs?.total) && !Number(stats?.moments_count)) {
+      const empty = document.createElement("p");
+      empty.className = "muted-text";
+      empty.style.margin = "0";
+      empty.textContent = "过去 7 天还很安静，先去聊两句吧～";
+      box.appendChild(empty);
+    }
+  } catch (err) {
+    box.textContent = `加载失败：${err?.code || err?.message || err}`;
+  }
+}
+
+function renderDndCard(dnd) {
+  if (!dnd) return;
+  state.dndState = dnd;
+  if (els["dnd-enabled-toggle"]) els["dnd-enabled-toggle"].checked = Boolean(dnd.enabled);
+  if (els["dnd-start-input"] && dnd.quiet_hours_start) els["dnd-start-input"].value = dnd.quiet_hours_start;
+  if (els["dnd-end-input"] && dnd.quiet_hours_end) els["dnd-end-input"].value = dnd.quiet_hours_end;
+  const badge = els["dnd-status-badge"];
+  const unmuteBtn = els["btn-dnd-unmute"];
+  if (unmuteBtn) unmuteBtn.hidden = !dnd.is_muted_now;
+  if (!badge) return;
+  if (dnd.is_muted_now && dnd.muted_until_ms) {
+    const dt = new Date(Number(dnd.muted_until_ms));
+    const hhmm = `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+    badge.textContent = `静音至 ${hhmm}`;
+    badge.className = "tag tag-danger";
+  } else if (dnd.is_quiet_hours_now) {
+    badge.textContent = "免打扰中";
+    badge.className = "tag tag-danger";
+  } else if (dnd.enabled) {
+    badge.textContent = `${dnd.quiet_hours_start}–${dnd.quiet_hours_end}`;
+    badge.className = "tag tag-success";
+  } else {
+    badge.textContent = "已关闭";
+    badge.className = "tag tag-muted";
+  }
+}
+
+async function refreshDndCard() {
+  if (!els["dnd-status-badge"]) return;
+  try {
+    const data = await api.getDndSettings();
+    if (data?.dnd) renderDndCard(data.dnd);
+  } catch {
+    els["dnd-status-badge"].textContent = "暂不可用";
+  }
+}
+
+function populateExportRoomSelect() {
+  const sel = els["export-room-select"];
+  if (!sel) return;
+  const prev = sel.value;
+  sel.replaceChildren();
+  for (const room of state.rooms) {
+    const opt = document.createElement("option");
+    opt.value = room.id;
+    opt.textContent = room.kind === "group" ? `[群] ${room.name || room.id}` : (room.peer?.display_name || room.peer_id || room.id);
+    sel.appendChild(opt);
+  }
+  if (prev && state.rooms.some((r) => r.id === prev)) sel.value = prev;
+  else if (state.activeRoomId && state.rooms.some((r) => r.id === state.activeRoomId)) sel.value = state.activeRoomId;
+}
+
+async function refreshStorageHealthCard() {
+  populateExportRoomSelect();
+  if (!els["storage-db-size"]) return;
+  try {
+    const s = await api.getStorageHealth();
+    if (els["storage-msg-badge"]) els["storage-msg-badge"].textContent = `${s.message_count ?? 0} 条消息`;
+    els["storage-db-size"].textContent = formatBytes(s.db_bytes || 0);
+    els["storage-assets-size"].textContent = `${formatBytes(s.assets_bytes || 0)}（${s.assets_count ?? 0} 个文件）`;
+    els["storage-disk-free"].textContent = `${formatBytes(s.disk_free_bytes || 0)} 可用`;
+    if (s.latest_backup) {
+      els["storage-last-backup"].textContent = `${formatTimeShort(s.latest_backup.created_at)}（${formatBytes(s.latest_backup.size_bytes)} · 共 ${s.backups_count} 份）`;
+    } else {
+      els["storage-last-backup"].textContent = "尚未备份";
+    }
+  } catch {
+    if (els["storage-msg-badge"]) els["storage-msg-badge"].textContent = "暂不可用";
+  }
 }
 
 // Device management (T2.2)
@@ -3453,6 +4939,9 @@ async function refreshDevicesView() {
   });
   refreshNativeKeepaliveCard();
   refreshCacheCard();
+  refreshDndCard();
+  refreshWeeklyStatsCard();
+  refreshStorageHealthCard();
   refreshAgentsSummaryCard();
 
   try {
@@ -3555,6 +5044,11 @@ async function resetToPairView(toastMessage, { clearCache = false } = {}) {
   state.typingByRoom.forEach((t) => t.timerId && clearTimeout(t.timerId));
   state.typingByRoom.clear();
   state.stickers = null;
+  state.activeStickerPack = null;
+  state.recentStickers = [];
+  state.bookmarkedMsgIds.clear();
+  state.expandedJobIds.clear();
+  state.jobTailCache.clear();
   if (clearCache) {
     api.clearAuth();
     await clearAllCache();
@@ -3699,13 +5193,17 @@ async function routeInitialView() {
 }
 
 async function enterAuthenticatedApp({ timeoutMs = 8000 } = {}) {
-  const [meData, roomsData, healthData, outboxItems, bootCache] = await Promise.all([
+  const [meData, roomsData, healthData, outboxItems, bootCache, cachedRecent] = await Promise.all([
     api.me({ timeoutMs }),
     api.listRooms({ timeoutMs }),
     api.health({ timeoutMs }).catch(() => null),
     listOutbox(),
     loadBootCache(),
+    getMeta("recent_stickers").catch(() => null),
   ]);
+  if (Array.isArray(cachedRecent)) {
+    state.recentStickers = cachedRecent;
+  }
   state.me = meData.principal;
   state.currentDevice = meData.device;
   state.authMethod = meData.auth_method;
@@ -3714,7 +5212,8 @@ async function enterAuthenticatedApp({ timeoutMs = 8000 } = {}) {
   state.offlineMode = false;
   if (Array.isArray(bootCache.stickers) && state.stickers === null) {
     state.stickers = bootCache.stickers;
-    state.activeStickerPack = state.stickers[0]?.id || null;
+    state.activeStickerPack =
+      getValidRecentStickers().length > 0 ? RECENT_STICKERS_TAB_ID : state.stickers[0]?.id || null;
   }
   hydrateOutboxMap(outboxItems);
 
@@ -3730,6 +5229,8 @@ async function enterAuthenticatedApp({ timeoutMs = 8000 } = {}) {
 
   // Refresh sticker manifest in background so offline drawer works even before opening it.
   refreshPendingItems({ render: false });
+  refreshMoments({ markSeen: false });
+  syncBookmarkedIds();
   api
     .listStickers()
     .then((data) => {
@@ -3797,7 +5298,148 @@ function bindEvents() {
   });
 
   // Rooms view
+  els["btn-open-moments"]?.addEventListener("click", () => openMomentsSheet());
+  els["btn-moments-close"]?.addEventListener("click", () => closeMomentsSheet());
+  els["btn-moments-refresh"]?.addEventListener("click", () => refreshMoments({ markSeen: true }));
+  els["moments-sheet"]?.addEventListener("click", (ev) => {
+    if (ev.target === els["moments-sheet"]) closeMomentsSheet();
+  });
+  els["btn-refresh-weekly-stats"]?.addEventListener("click", () => refreshWeeklyStatsCard());
+  els["moments-file-input"]?.addEventListener("change", (ev) => {
+    const picked = Array.from(ev.target.files || []).filter((f) => f && String(f.type || "").startsWith("image/"));
+    const remain = Math.max(0, 4 - momentsPendingFiles.length);
+    if (picked.length > remain) {
+      showToast("每条说说最多配 4 张图喵");
+    }
+    for (const file of picked.slice(0, remain)) {
+      momentsPendingFiles.push({ file, previewUrl: URL.createObjectURL(file) });
+    }
+    ev.target.value = "";
+    updateMomentsPickUi();
+  });
+  els["moments-composer"]?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const text = els["moments-text-input"]?.value.trim() || "";
+    if (!text && !momentsPendingFiles.length) {
+      showToast("写点内容或选张图再发吧");
+      return;
+    }
+    const postBtn = els["btn-moments-post"];
+    if (postBtn) postBtn.disabled = true;
+    try {
+      const imageAssetIds = [];
+      for (const entry of momentsPendingFiles) {
+        const up = await api.uploadAsset(entry.file, entry.file.name || "moment.jpg");
+        if (up?.asset_id) imageAssetIds.push(up.asset_id);
+      }
+      const res = await api.createMoment({ text, imageAssetIds });
+      if (res?.moment) {
+        momentsCache = [res.moment, ...momentsCache.filter((x) => x.id !== res.moment.id)];
+      }
+      if (els["moments-text-input"]) els["moments-text-input"].value = "";
+      clearMomentsPendingFiles();
+      markMomentsSeenNow();
+      renderMomentsList();
+      showToast("说说已发布");
+    } catch (err) {
+      showToast(`发布失败：${err?.code || err?.message || err}`);
+    } finally {
+      if (postBtn) postBtn.disabled = false;
+    }
+  });
+  els["btn-open-bookmarks"]?.addEventListener("click", () => openBookmarksSheet());
+  els["btn-bookmarks-close"]?.addEventListener("click", () => closeBookmarksSheet());
+  els["bookmarks-sheet"]?.addEventListener("click", (ev) => {
+    if (ev.target === els["bookmarks-sheet"]) closeBookmarksSheet();
+  });
+  els["bookmarks-filter-bar"]?.querySelectorAll("[data-bmk-cat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cat = btn.getAttribute("data-bmk-cat") || "all";
+      state.bookmarksCategory = cat;
+      els["bookmarks-filter-bar"].querySelectorAll("[data-bmk-cat]").forEach((b) => {
+        b.classList.toggle("is-active", b === btn);
+      });
+      renderBookmarksList();
+    });
+  });
   els["btn-pending"]?.addEventListener("click", () => openPendingSheet());
+  els["btn-pending-add-rem"]?.addEventListener("click", () => {
+    const form = els["pending-add-rem-form"];
+    if (!form) return;
+    form.hidden = !form.hidden;
+    if (!form.hidden) {
+      pendingSelectedTargetIds.clear();
+      syncPendingRemRoomOptions(state.activeRoomId || state.rooms[0]?.id || "");
+      if (els["pending-rem-datetime"] && !els["pending-rem-datetime"].value) {
+        els["pending-rem-datetime"].value = toDatetimeLocalValue(Date.now() + 30 * 60_000);
+      }
+      els["pending-rem-text"]?.focus();
+    }
+  });
+  els["pending-rem-room"]?.addEventListener("change", () => {
+    pendingSelectedTargetIds.clear();
+    renderPendingRemTargets();
+  });
+  els["pending-rem-wake"]?.addEventListener("change", () => {
+    renderPendingRemTargets();
+  });
+  els["btn-pending-rem-cancel"]?.addEventListener("click", () => {
+    if (els["pending-add-rem-form"]) els["pending-add-rem-form"].hidden = true;
+  });
+  els["pending-add-rem-form"]?.querySelectorAll("[data-rem-delay]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const delaySec = Number(btn.getAttribute("data-rem-delay")) || 600;
+      if (els["pending-rem-datetime"]) {
+        els["pending-rem-datetime"].value = toDatetimeLocalValue(Date.now() + delaySec * 1000);
+      }
+    });
+  });
+  els["btn-rem-preset-morning"]?.addEventListener("click", () => {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    d.setHours(9, 0, 0, 0);
+    if (els["pending-rem-datetime"]) els["pending-rem-datetime"].value = toDatetimeLocalValue(d.getTime());
+  });
+  els["pending-add-rem-form"]?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const text = els["pending-rem-text"]?.value.trim();
+    const dtRaw = els["pending-rem-datetime"]?.value;
+    const notifyAgent = Boolean(els["pending-rem-wake"]?.checked);
+    if (!text) return;
+    const targetRoomId = els["pending-rem-room"]?.value || state.activeRoomId || state.rooms[0]?.id;
+    if (!targetRoomId) {
+      showToast("暂无可用会话房间");
+      return;
+    }
+    const targetRoom = getRoom(targetRoomId);
+    const targetAgentIds =
+      notifyAgent && targetRoom?.kind === "group" && pendingSelectedTargetIds.size > 0
+        ? Array.from(pendingSelectedTargetIds)
+        : null;
+    const triggerMs = dtRaw ? new Date(dtRaw).getTime() : Date.now() + 30 * 60_000;
+    if (!Number.isFinite(triggerMs) || triggerMs <= Date.now() - 5000) {
+      showToast("请选择未来的提醒时间");
+      return;
+    }
+    try {
+      await api.createReminder({
+        roomId: targetRoomId,
+        text,
+        triggerAtMs: triggerMs,
+        notifyAgent,
+        targetAgentIds,
+      });
+      els["pending-rem-text"].value = "";
+      if (els["pending-rem-wake"]) els["pending-rem-wake"].checked = false;
+      pendingSelectedTargetIds.clear();
+      renderPendingRemTargets();
+      els["pending-add-rem-form"].hidden = true;
+      showToast(`提醒已添加到「${getRoomShortLabel(targetRoom)}」`);
+      await refreshPendingItems({ render: true });
+    } catch (err) {
+      showToast(`添加提醒失败：${err?.code || err?.message || err}`);
+    }
+  });
   els["btn-pending-refresh"]?.addEventListener("click", () => refreshPendingItems({ render: true }));
   els["btn-pending-close"]?.addEventListener("click", () => closePendingSheet());
   els["pending-sheet"]?.addEventListener("click", (ev) => {
@@ -3806,13 +5448,33 @@ function bindEvents() {
   els["btn-new-group"]?.addEventListener("click", () => openCreateGroupSheet());
   els["btn-open-devices"].addEventListener("click", () => openDevicesView());
 
+  // Dedicated Bot Inbox view controls
+  els["btn-bots-back"]?.addEventListener("click", () => {
+    state.lastListView = "rooms";
+    showView("rooms");
+    history.replaceState(null, "", "#/rooms");
+    renderRoomsList();
+  });
+  els["btn-bots-manage"]?.addEventListener("click", () => {
+    openCreateAgentSheet();
+    const botRadio = els["create-agent-form"]?.querySelector('input[name="create-agent-role"][value="bot"]');
+    if (botRadio) botRadio.checked = true;
+  });
+
   // Chat header & scroll
   els["btn-chat-group-settings"]?.addEventListener("click", () => openGroupSettingsSheet());
   els["btn-chat-back"].addEventListener("click", () => {
+    const active = getRoom(state.activeRoomId);
+    const backToBots = state.lastListView === "bots" || isBotDmRoom(active);
     state.activeRoomId = null;
     notifyNativeActiveRoom("");
-    showView("rooms");
-    history.replaceState(null, "", "#/rooms");
+    if (backToBots) {
+      showView("bots");
+      history.replaceState(null, "", "#/bots");
+    } else {
+      showView("rooms");
+      history.replaceState(null, "", "#/rooms");
+    }
     renderRoomsList();
   });
   els["btn-chat-search"]?.addEventListener("click", () => {
@@ -3976,6 +5638,21 @@ function bindEvents() {
     closeMsgMenu();
     if (msg) setReplyDraft(msg);
   });
+  els["btn-menu-bookmark"]?.addEventListener("click", async () => {
+    const msg = state.menuMessage;
+    closeMsgMenu();
+    if (msg) await handleToggleBookmark(msg);
+  });
+  els["btn-menu-poke"]?.addEventListener("click", async () => {
+    const msg = state.menuMessage;
+    closeMsgMenu();
+    if (msg?.sender_id) await handlePoke(msg.sender_id, { wakeAgent: false });
+  });
+  els["btn-menu-poke-wake"]?.addEventListener("click", async () => {
+    const msg = state.menuMessage;
+    closeMsgMenu();
+    if (msg?.sender_id) await handlePoke(msg.sender_id, { wakeAgent: true });
+  });
   els["btn-menu-forward"]?.addEventListener("click", () => {
     const msg = state.menuMessage;
     closeMsgMenu();
@@ -4063,6 +5740,80 @@ function bindEvents() {
   els["create-agent-sheet"]?.addEventListener("click", (ev) => {
     if (ev.target === els["create-agent-sheet"]) closeCreateAgentSheet();
   });
+  els["btn-edit-agent-close"]?.addEventListener("click", () => closeEditAgentSheet());
+  els["edit-agent-sheet"]?.addEventListener("click", (ev) => {
+    if (ev.target === els["edit-agent-sheet"]) closeEditAgentSheet();
+  });
+  els["edit-agent-form"]?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!editingAgentId) return;
+    const displayName = els["edit-agent-name"]?.value.trim();
+    if (!displayName) return;
+    const avatarEmoji = els["edit-agent-emoji"]?.value.trim() || null;
+    const description = els["edit-agent-desc"]?.value.trim() || null;
+    const enabled = Boolean(els["edit-agent-enabled"]?.checked);
+    const role = els["edit-agent-form"]?.querySelector('input[name="edit-agent-role"]:checked')?.value || "agent";
+    try {
+      await api.updatePrincipal(editingAgentId, {
+        display_name: displayName,
+        avatar_emoji: avatarEmoji,
+        description,
+        enabled,
+        role,
+      });
+      await refreshAgentsSummaryCard();
+      const roomsData = await api.listRooms().catch(() => null);
+      if (Array.isArray(roomsData?.rooms)) {
+        state.rooms = roomsData.rooms;
+        setMeta("rooms", state.rooms);
+        renderRoomsList();
+      }
+      showToast("已保存修改");
+      closeEditAgentSheet();
+    } catch (err) {
+      showToast(`保存失败：${err?.code || err?.message || err}`);
+    }
+  });
+  els["btn-edit-agent-rotate"]?.addEventListener("click", async () => {
+    if (!editingAgentId) return;
+    if (!window.confirm(`确定重置「${editingAgentId}」的 Token？旧 Token 会立即失效。`)) return;
+    try {
+      const res = await api.rotatePrincipalToken(editingAgentId);
+      if (els["edit-agent-new-token"]) els["edit-agent-new-token"].textContent = res.token || "";
+      if (els["edit-agent-token-box"]) els["edit-agent-token-box"].hidden = false;
+      showToast("Token 已重置，请立即复制保存");
+    } catch (err) {
+      showToast(`重置失败：${err?.code || err?.message || err}`);
+    }
+  });
+  els["btn-copy-edit-token"]?.addEventListener("click", async () => {
+    const val = els["edit-agent-new-token"]?.textContent || "";
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast("已复制新 Token");
+    } catch {
+      showToast("请长按手动复制 Token");
+    }
+  });
+  els["btn-edit-agent-delete"]?.addEventListener("click", async () => {
+    if (!editingAgentId) return;
+    if (!window.confirm(`确定删除「${editingAgentId}」？无消息记录会直接移除，有历史消息则会停用并保留记录。`)) return;
+    try {
+      const res = await api.deletePrincipal(editingAgentId);
+      closeEditAgentSheet();
+      await refreshAgentsSummaryCard();
+      const roomsData = await api.listRooms().catch(() => null);
+      if (Array.isArray(roomsData?.rooms)) {
+        state.rooms = roomsData.rooms;
+        setMeta("rooms", state.rooms);
+        renderRoomsList();
+      }
+      showToast(res?.mode === "deleted" ? "已彻底删除" : "已停用并保留历史消息");
+    } catch (err) {
+      showToast(`删除失败：${err?.code || err?.message || err}`);
+    }
+  });
   els["create-agent-form"]?.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const errEl = els["create-agent-error"];
@@ -4071,6 +5822,7 @@ function bindEvents() {
     const displayName = els["create-agent-name"].value.trim();
     const avatarEmoji = els["create-agent-emoji"].value.trim() || null;
     const description = els["create-agent-desc"].value.trim() || null;
+    const role = els["create-agent-form"]?.querySelector('input[name="create-agent-role"]:checked')?.value || "agent";
     if (!id || !displayName) {
       errEl.textContent = "请填写 ID 和昵称";
       errEl.hidden = false;
@@ -4078,7 +5830,7 @@ function bindEvents() {
     }
     els["btn-create-agent-submit"].disabled = true;
     try {
-      const res = await api.createPrincipal({ id, displayName, avatarEmoji, description });
+      const res = await api.createPrincipal({ id, displayName, avatarEmoji, description, role });
       const serverUrl = api.serverUrl || window.location.origin;
       const summary = [
         `AGENTCHAT_SERVER_URL=${serverUrl}`,
@@ -4196,6 +5948,111 @@ function bindEvents() {
     await refreshCacheCard();
     showToast("本地媒体缓存已清理");
   });
+  // DND / temporary mute controls (Wave 2)
+  els["btn-dnd-save"]?.addEventListener("click", async () => {
+    try {
+      const res = await api.updateDndSettings({
+        enabled: Boolean(els["dnd-enabled-toggle"]?.checked),
+        quiet_hours_start: els["dnd-start-input"]?.value || "23:00",
+        quiet_hours_end: els["dnd-end-input"]?.value || "08:00",
+      });
+      if (res?.dnd) renderDndCard(res.dnd);
+      showToast("免打扰设置已保存");
+    } catch (err) {
+      showToast(`保存失败：${err?.code || err?.message || err}`);
+    }
+  });
+  document.querySelectorAll("[data-mute-min]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const mins = Number(btn.getAttribute("data-mute-min")) || 60;
+      try {
+        const res = await api.updateDndSettings({ mute_minutes: mins });
+        if (res?.dnd) renderDndCard(res.dnd);
+        showToast(`已临时静音 ${mins >= 60 ? `${mins / 60} 小时` : `${mins} 分钟`}`);
+      } catch (err) {
+        showToast(`静音失败：${err?.code || err?.message || err}`);
+      }
+    });
+  });
+  els["btn-dnd-mute-morning"]?.addEventListener("click", async () => {
+    const endStr = els["dnd-end-input"]?.value || "08:00";
+    const [eh, em] = endStr.split(":").map((x) => parseInt(x, 10) || 0);
+    const target = new Date();
+    target.setHours(eh, em, 0, 0);
+    if (target.getTime() <= Date.now()) target.setDate(target.getDate() + 1);
+    try {
+      const res = await api.updateDndSettings({ muted_until_ms: target.getTime() });
+      if (res?.dnd) renderDndCard(res.dnd);
+      showToast(`已静音至 ${endStr}`);
+    } catch (err) {
+      showToast(`静音失败：${err?.code || err?.message || err}`);
+    }
+  });
+  els["btn-dnd-unmute"]?.addEventListener("click", async () => {
+    try {
+      const res = await api.updateDndSettings({ clear_mute: true });
+      if (res?.dnd) renderDndCard(res.dnd);
+      showToast("已解除临时静音");
+    } catch (err) {
+      showToast(`解除失败：${err?.code || err?.message || err}`);
+    }
+  });
+  // Storage backup & export (Wave 2)
+  els["btn-create-backup"]?.addEventListener("click", async () => {
+    const btn = els["btn-create-backup"];
+    btn.disabled = true;
+    try {
+      const res = await api.createBackup();
+      if (res?.storage) {
+        await refreshStorageHealthCard();
+      }
+      showToast(`备份完成：${res?.backup?.name || "ok"}（${formatBytes(res?.backup?.size_bytes || 0)}）`);
+    } catch (err) {
+      showToast(`备份失败：${err?.code || err?.message || err}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  const handleRoomExport = async (fmt, btnEl) => {
+    const roomId = els["export-room-select"]?.value;
+    if (!roomId) {
+      showToast("请先选择房间");
+      return;
+    }
+    const room = getRoom(roomId);
+    const safeName = (room?.kind === "group" ? room.name : room?.peer?.display_name) || roomId;
+    const origText = btnEl ? btnEl.textContent : "";
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = "导出中…";
+    }
+    try {
+      const res = await api.exportRoomHistory(roomId, fmt, `agentchat_${safeName}`, {
+        onProgress: (info) => {
+          if (!btnEl) return;
+          if (info && Number.isFinite(info.percent)) {
+            btnEl.textContent = `导出 ${Math.round(info.percent)}%`;
+          }
+        },
+      });
+      if (res?.legacy) {
+        showToast(`已开始 ${fmt.toUpperCase()} 导出，请留意完成提示`);
+      } else if (res?.via === "browser" || res?.via === "blob") {
+        showToast(`已开始 ${fmt.toUpperCase()} 导出`);
+      } else {
+        showToast(`已保存到 下载/AgentChat/${res?.savedName || `agentchat_${safeName}`}`);
+      }
+    } catch (err) {
+      showToast(`导出失败：${err?.code || err?.message || err}`);
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = origText;
+      }
+    }
+  };
+  els["btn-export-md"]?.addEventListener("click", (ev) => handleRoomExport("markdown", ev.currentTarget));
+  els["btn-export-json"]?.addEventListener("click", (ev) => handleRoomExport("json", ev.currentTarget));
   els["btn-native-notif-perm"]?.addEventListener("click", () => {
     window.AgentChatNative?.requestNotificationPermission?.();
     showToast("请在系统弹窗中允许通知权限");
@@ -4267,6 +6124,35 @@ function bindEvents() {
     }
   });
 
+  // Chat header double-tap to poke in 1v1 DM rooms.
+  const chatPeerEl = document.querySelector(".chat-peer");
+  if (chatPeerEl) {
+    attachDoubleTapHandler(chatPeerEl, () => {
+      const room = getRoom(state.activeRoomId);
+      if (room && room.kind === "dm" && room.peer_id) {
+        handlePoke(room.peer_id, { wakeAgent: false });
+      }
+    });
+  }
+
+  // Doc preview overlay (Wave 1: .md / .txt)
+  els["btn-doc-preview-close"]?.addEventListener("click", closeDocPreview);
+  els["btn-doc-preview-mode"]?.addEventListener("click", () => {
+    if (!state.docPreviewState || state.docPreviewState.kind !== "markdown") return;
+    state.docPreviewState.mode = state.docPreviewState.mode === "raw" ? "rendered" : "raw";
+    renderDocPreviewContent();
+  });
+  els["btn-doc-preview-copy"]?.addEventListener("click", async () => {
+    const text = state.docPreviewState?.text;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("已复制全文");
+    } catch {
+      showToast("复制失败");
+    }
+  });
+
   // Lightbox
   els["btn-lightbox-close"].addEventListener("click", closeLightbox);
   els["lightbox-stage"].addEventListener("click", (ev) => {
@@ -4277,7 +6163,11 @@ function bindEvents() {
   });
   window.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
-    if (!els["lightbox"].hidden) closeLightbox();
+    if (els["doc-preview"] && !els["doc-preview"].hidden) closeDocPreview();
+    else if (els["moments-sheet"] && !els["moments-sheet"].hidden) closeMomentsSheet();
+    else if (els["bookmarks-sheet"] && !els["bookmarks-sheet"].hidden) closeBookmarksSheet();
+    else if (!els["lightbox"].hidden) closeLightbox();
+    else if (els["edit-agent-sheet"] && !els["edit-agent-sheet"].hidden) closeEditAgentSheet();
     else if (els["create-agent-sheet"] && !els["create-agent-sheet"].hidden) closeCreateAgentSheet();
     else if (els["group-settings-sheet"] && !els["group-settings-sheet"].hidden) closeGroupSettingsSheet();
     else if (els["create-group-sheet"] && !els["create-group-sheet"].hidden) closeCreateGroupSheet();
@@ -4346,12 +6236,28 @@ function bindEvents() {
     },
     handleSharedFiles: (items) => processSharedFiles(items),
     handleBackButton: () => {
+      if (els["doc-preview"] && !els["doc-preview"].hidden) {
+        closeDocPreview();
+        return true;
+      }
       if (els["lightbox"] && !els["lightbox"].hidden) {
         closeLightbox();
         return true;
       }
+      if (els["moments-sheet"] && !els["moments-sheet"].hidden) {
+        closeMomentsSheet();
+        return true;
+      }
+      if (els["bookmarks-sheet"] && !els["bookmarks-sheet"].hidden) {
+        closeBookmarksSheet();
+        return true;
+      }
       if (els["pending-sheet"] && !els["pending-sheet"].hidden) {
         closePendingSheet();
+        return true;
+      }
+      if (els["edit-agent-sheet"] && !els["edit-agent-sheet"].hidden) {
+        closeEditAgentSheet();
         return true;
       }
       if (els["create-agent-sheet"] && !els["create-agent-sheet"].hidden) {
@@ -4404,11 +6310,25 @@ function bindEvents() {
         }
         return true;
       }
-      if (state.view === "chat") {
-        state.activeRoomId = null;
-        notifyNativeActiveRoom("");
+      if (state.view === "bots") {
+        state.lastListView = "rooms";
         showView("rooms");
         history.replaceState(null, "", "#/rooms");
+        renderRoomsList();
+        return true;
+      }
+      if (state.view === "chat") {
+        const active = getRoom(state.activeRoomId);
+        const backToBots = state.lastListView === "bots" || isBotDmRoom(active);
+        state.activeRoomId = null;
+        notifyNativeActiveRoom("");
+        if (backToBots) {
+          showView("bots");
+          history.replaceState(null, "", "#/bots");
+        } else {
+          showView("rooms");
+          history.replaceState(null, "", "#/rooms");
+        }
         renderRoomsList();
         return true;
       }

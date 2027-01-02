@@ -430,7 +430,8 @@ class TestOutboundMediaAndFallbacks(AioHTTPTestCase):
                     lambda e: e.get("type") == "message.created" and e["message"]["sender_kind"] == "system",
                 )
                 self.assertEqual(err_notice["message"]["parts"][0]["level"], "error")
-                self.assertIn("disk full", err_notice["message"]["parts"][0]["text"])
+                self.assertIn("磁盘空间不足", err_notice["message"]["parts"][0]["text"])
+                self.assertIn("disk_full", err_notice["message"]["parts"][0]["text"])
 
                 # 4. Completely empty response emits warning notice.
                 await self.client.post(
@@ -594,6 +595,77 @@ class TestNoReplySentinelFiltering(unittest.TestCase):
             _strip_no_reply_lines("说明：\n```txt\nNO_REPLY\n```\nNO_REPLY"),
             "说明：\n```txt\nNO_REPLY\n```",
         )
+
+
+class TestOptimizationBatchFixes(unittest.IsolatedAsyncioTestCase):
+    def test_humanize_turn_error_mappings(self):
+        from adapters.agy_bridge import humanize_turn_error
+
+        msg, code = humanize_turn_error("invalid model selection: foo-bar")
+        self.assertEqual(code, "model_invalid")
+        self.assertIn("模型", msg)
+
+        msg, code = humanize_turn_error("read ECONNRESET at TLSWrap")
+        self.assertEqual(code, "net_reset")
+        self.assertIn("网络", msg)
+
+        msg, code = humanize_turn_error("upstream proxy 502 Bad Gateway")
+        self.assertEqual(code, "net_unavailable")
+        self.assertIn("代理", msg)
+
+        msg, code = humanize_turn_error("something completely weird")
+        self.assertEqual(code, "turn_error")
+        self.assertNotIn("weird", msg)
+
+    async def test_dm_incremental_context_includes_external_self_sent_message(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock
+        from adapters.agy_bridge import AgyBridge, BridgeConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = BridgeConfig(
+                server_url="http://127.0.0.1:1",
+                agent_id="cat_a",
+                token="tok",
+                workspace_dir=root,
+                sessions_dir=root / "sessions",
+                cache_dir=root / "cache",
+                wait_for_stt=False,
+            )
+            bridge = AgyBridge(cfg)
+            bridge._principal_names["cat_a"] = "星光猫猫"
+            bridge.store.set_last_seen_seq("rm_dm", 2)
+
+            bridge._fetch_room_range = AsyncMock(
+                return_value=[
+                    {
+                        "id": "msg_patrol_3",
+                        "seq": 3,
+                        "sender_id": "cat_a",
+                        "retracted": False,
+                        "parts": [{"type": "text", "text": "巡检报告：一切正常喵"}],
+                    }
+                ]
+            )
+            prompt = await bridge._assemble_prompt(
+                {
+                    "room_id": "rm_dm",
+                    "room_kind": "dm",
+                    "sender_display_name": "老大",
+                    "message": {
+                        "id": "msg_user_4",
+                        "seq": 4,
+                        "sender_id": "owner",
+                        "parts": [{"type": "text", "text": "刚才那条看到了"}],
+                    },
+                }
+            )
+            self.assertIn("=== 期间上下文增量 ===", prompt)
+            self.assertIn("星光猫猫（己方外部已发）", prompt)
+            self.assertIn("巡检报告：一切正常喵", prompt)
+            self.assertIn("刚才那条看到了", prompt)
 
 
 if __name__ == "__main__":

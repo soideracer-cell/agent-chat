@@ -239,6 +239,7 @@ class AgentChatClient:
         trigger_at_ms: int | None = None,
         delay_seconds: float | None = None,
         notify_agent: bool = False,
+        target_agent_ids: list[str] | None = None,
         room_id: str | None = None,
     ) -> dict[str, Any]:
         target_room = self._resolve_room_id(room_id)
@@ -247,6 +248,8 @@ class AgentChatClient:
             "text": text,
             "notify_agent": bool(notify_agent),
         }
+        if notify_agent and target_agent_ids:
+            body["target_agent_ids"] = [str(x).strip() for x in target_agent_ids if str(x).strip()]
         if trigger_at_ms is not None:
             body["trigger_at_ms"] = int(trigger_at_ms)
         elif delay_seconds is not None:
@@ -295,6 +298,8 @@ class AgentChatClient:
         avatar_emoji: str | None = None,
         set_avatar_asset_id: bool = False,
         set_avatar_emoji: bool = False,
+        poke_suffix: str | None = None,
+        set_poke_suffix: bool = False,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if display_name is not None:
@@ -303,6 +308,8 @@ class AgentChatClient:
             body["avatar_asset_id"] = avatar_asset_id
         if set_avatar_emoji:
             body["avatar_emoji"] = avatar_emoji
+        if set_poke_suffix:
+            body["poke_suffix"] = poke_suffix
         return self._request_json("PATCH", "/api/me/profile", json_body=body)
 
     def update_my_status(
@@ -381,6 +388,185 @@ class AgentChatClient:
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         jid = urllib.parse.quote(job_id.strip(), safe="")
         return self._request_json("POST", f"/api/agents/self/jobs/{jid}/cancel", base_url=self.jobs_url)
+
+    def react_message(
+        self,
+        message_id: str,
+        emoji: str,
+        *,
+        action: str = "toggle",
+        room_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_room = self._resolve_room_id(room_id)
+        mid = message_id.strip()
+        if not mid:
+            raise ValueError("message_id is required")
+        em = emoji.strip()
+        if not em:
+            raise ValueError("emoji is required")
+        return self._request_json(
+            "POST",
+            f"/api/rooms/{urllib.parse.quote(target_room, safe='')}/messages/{urllib.parse.quote(mid, safe='')}/reactions",
+            json_body={"emoji": em, "action": action},
+        )
+
+    def poke(
+        self,
+        *,
+        target_id: str | None = None,
+        room_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_room = self._resolve_room_id(room_id)
+        body: dict[str, Any] = {"wake_agent": False}
+        if isinstance(target_id, str) and target_id.strip():
+            body["target_id"] = target_id.strip()
+        return self._request_json(
+            "POST",
+            f"/api/rooms/{urllib.parse.quote(target_room, safe='')}/poke",
+            json_body=body,
+        )
+
+    def add_bookmark(self, *, message_id: str, room_id: str | None = None) -> dict[str, Any]:
+        target_room = self._resolve_room_id(room_id)
+        return self._request_json(
+            "POST",
+            "/api/bookmarks",
+            json_body={"room_id": target_room, "message_id": str(message_id).strip()},
+        )
+
+    def list_bookmarks(self, *, category: str = "all", limit: int = 30) -> list[dict[str, Any]]:
+        query = urllib.parse.urlencode({"category": category or "all", "limit": int(limit)})
+        res = self._request_json("GET", f"/api/bookmarks?{query}")
+        items = res.get("bookmarks")
+        return items if isinstance(items, list) else []
+
+    def remove_bookmark(self, bookmark_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "DELETE",
+            f"/api/bookmarks/{urllib.parse.quote(str(bookmark_id).strip(), safe='')}",
+        )
+
+    def post_moment(self, *, text: str = "", image_asset_ids: list[str] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"text": str(text or "").strip()}
+        if image_asset_ids:
+            body["image_asset_ids"] = [str(x).strip() for x in image_asset_ids if str(x).strip()][:4]
+        return self._request_json("POST", "/api/moments", json_body=body)
+
+    def list_moments(self, *, limit: int = 20, before_ts: int | None = None) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
+        if before_ts is not None:
+            params["before_ts"] = int(before_ts)
+        res = self._request_json("GET", f"/api/moments?{urllib.parse.urlencode(params)}")
+        items = res.get("moments")
+        return items if isinstance(items, list) else []
+
+    def like_moment(self, moment_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/api/moments/{urllib.parse.quote(str(moment_id).strip(), safe='')}/like",
+            json_body={},
+        )
+
+    def comment_moment(self, moment_id: str, text: str) -> dict[str, Any]:
+        return self._request_json(
+            "POST",
+            f"/api/moments/{urllib.parse.quote(str(moment_id).strip(), safe='')}/comments",
+            json_body={"text": str(text or "").strip()},
+        )
+
+    def list_principals(self) -> list[dict[str, Any]]:
+        res = self._request_json("GET", "/api/principals")
+        items = res.get("principals")
+        return items if isinstance(items, list) else []
+
+    def create_bot(
+        self,
+        *,
+        bot_id: str,
+        display_name: str,
+        avatar_emoji: str | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "id": str(bot_id).strip(),
+            "display_name": str(display_name).strip(),
+            "role": "bot",
+        }
+        if avatar_emoji is not None:
+            body["avatar_emoji"] = str(avatar_emoji).strip()
+        if description is not None:
+            body["description"] = str(description).strip()
+        return self._request_json("POST", "/api/principals", json_body=body)
+
+    def update_bot(
+        self,
+        bot_id: str,
+        *,
+        display_name: str | None = None,
+        avatar_emoji: str | None = None,
+        description: str | None = None,
+        enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if display_name is not None:
+            body["display_name"] = str(display_name).strip()
+        if avatar_emoji is not None:
+            body["avatar_emoji"] = str(avatar_emoji).strip()
+        if description is not None:
+            body["description"] = str(description).strip()
+        if enabled is not None:
+            body["enabled"] = bool(enabled)
+        return self._request_json(
+            "PATCH",
+            f"/api/principals/{urllib.parse.quote(str(bot_id).strip(), safe='')}",
+            json_body=body,
+        )
+
+    def delete_bot(self, bot_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "DELETE",
+            f"/api/principals/{urllib.parse.quote(str(bot_id).strip(), safe='')}",
+        )
+
+    def click_action(
+        self,
+        message_id: str,
+        action_id: str,
+        *,
+        room_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_room = self._resolve_room_id(room_id)
+        mid = str(message_id).strip()
+        aid = str(action_id).strip()
+        if not mid:
+            raise ValueError("message_id is required")
+        if not aid:
+            raise ValueError("action_id is required")
+        return self._request_json(
+            "POST",
+            f"/api/rooms/{urllib.parse.quote(target_room, safe='')}/messages/{urllib.parse.quote(mid, safe='')}/action",
+            json_body={"action_id": aid},
+        )
+
+    def get_messages(
+        self,
+        *,
+        limit: int = 20,
+        before_seq: int | None = None,
+        after_seq: int | None = None,
+        room_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_room = self._resolve_room_id(room_id)
+        params: dict[str, str] = {"limit": str(max(1, min(200, int(limit))))}
+        if before_seq is not None:
+            params["before_seq"] = str(int(before_seq))
+        if after_seq is not None:
+            params["after_seq"] = str(int(after_seq))
+        qs = urllib.parse.urlencode(params)
+        return self._request_json(
+            "GET",
+            f"/api/rooms/{urllib.parse.quote(target_room, safe='')}/messages?{qs}",
+        )
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -478,6 +664,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "trigger_at_ms": {"type": "integer", "description": "Exact Unix timestamp in milliseconds."},
                 "trigger_at": {"type": "string", "description": "Optional ISO-8601 datetime string (local timezone if naive)."},
                 "notify_agent": {"type": "boolean", "description": "If true, also wake the agent turn when due (default false)."},
+                "target_agent_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of agent IDs to wake in a group room when notify_agent=true (omit for all agents in the room).",
+                },
                 "room_id": {"type": "string", "description": "Optional target room ID (defaults to AGENTCHAT_ROOM_ID)."},
             },
             "required": ["text"],
@@ -675,6 +866,230 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "react_message",
+        "description": (
+            "Toggle, add, or remove a small emoji reaction pill on a message in AgentChat. "
+            "Allowed emojis (32): ❤️ 😂 👍 🐾 🐟 🥰 🆗 🫡 👌 ✅ 🙏 👀 🤣 😭 😮 🤯 🥺 😡 🤔 🫠 😅 🙄 😴 👎 👏 🎉 🔥 ✨ 💯 😎 📌 ❓. "
+            "Does not trigger bot replies or hop counts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "string", "description": "Target message ID."},
+                "emoji": {"type": "string", "description": "One of the 32 allowed emojis (e.g. ❤️, 😂, 👍, 🐾, 🐟, 🆗, 🫡, ✅, 👀, 📌)."},
+                "action": {"type": "string", "description": "Optional action: toggle (default), add, or remove."},
+                "room_id": {"type": "string", "description": "Optional room ID (defaults to AGENTCHAT_ROOM_ID)."},
+            },
+            "required": ["message_id", "emoji"],
+        },
+    },
+    {
+        "name": "poke",
+        "description": (
+            "Send a playful 'poke / pat' notice in the current (or specified) room. "
+            "In 1v1 DM, defaults to poking the owner (may trigger a light push notification outside quiet hours). "
+            "Rate-limited by server cooldown and never triggers bot-to-bot reply loops."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_id": {"type": "string", "description": "Optional target principal ID (required in groups; optional in DM)."},
+                "room_id": {"type": "string", "description": "Optional room ID (defaults to AGENTCHAT_ROOM_ID)."},
+            },
+        },
+    },
+    {
+        "name": "update_poke_suffix",
+        "description": (
+            "Update your own poke suffix shown when someone pokes you (e.g. '的紫粉耳朵', '的大尾巴'). "
+            "Only modifies your own meta.poke_suffix (max 24 chars); pass clear=true or empty suffix to clear."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "suffix": {"type": "string", "description": "New poke suffix text (max 24 chars, e.g. '的紫粉耳朵')."},
+                "clear": {"type": "boolean", "description": "If true, clear your poke suffix (overrides config fallback)."},
+            },
+        },
+    },
+    {
+        "name": "bookmark_message",
+        "description": (
+            "Save a message into your own private AgentChat bookmarks (isolated per principal; "
+            "cannot read or modify the owner's bookmarks)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "string", "description": "Message ID to bookmark."},
+                "room_id": {"type": "string", "description": "Optional room ID (defaults to AGENTCHAT_ROOM_ID)."},
+            },
+            "required": ["message_id"],
+        },
+    },
+    {
+        "name": "list_bookmarks",
+        "description": "List your own private AgentChat bookmarks, optionally filtered by category.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "Filter category: all (default), text, image, video, file, or voice.",
+                },
+                "limit": {"type": "integer", "description": "Max items (default 30, max 300).", "minimum": 1, "maximum": 300},
+            },
+        },
+    },
+    {
+        "name": "remove_bookmark",
+        "description": "Remove one of your own private bookmarks by bookmark ID or message ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bookmark_id": {"type": "string", "description": "Bookmark ID (bmk_...) or message ID (msg_...) to remove."},
+            },
+            "required": ["bookmark_id"],
+        },
+    },
+    {
+        "name": "post_moment",
+        "description": (
+            "Post a short moment (with up to 4 optional local images) to the shared AgentChat Moments feed. "
+            "Great for casual discoveries or late-night thoughts without interrupting private chat."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Moment text content (max 2000 chars)."},
+                "image_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 4,
+                    "description": "Optional array of up to 4 absolute local image file paths.",
+                },
+            },
+        },
+    },
+    {
+        "name": "list_moments",
+        "description": "List recent posts from the shared AgentChat Moments feed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Max items (default 20, max 100).", "minimum": 1, "maximum": 100},
+                "before_ts": {"type": "integer", "description": "Optional pagination cursor timestamp (ms)."},
+            },
+        },
+    },
+    {
+        "name": "like_moment",
+        "description": "Toggle your like on a Moments post.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "moment_id": {"type": "string", "description": "Moment ID (mom_...)."},
+            },
+            "required": ["moment_id"],
+        },
+    },
+    {
+        "name": "comment_moment",
+        "description": "Leave a short comment on a Moments post (silent留言板; does not trigger agent reply turns).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "moment_id": {"type": "string", "description": "Moment ID (mom_...)."},
+                "text": {"type": "string", "description": "Comment text (max 500 chars)."},
+            },
+            "required": ["moment_id", "text"],
+        },
+    },
+    {
+        "name": "list_bots",
+        "description": "List pluggable script bots (role=bot) with online state and registered /commands.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "create_bot",
+        "description": (
+            "Create a pluggable script bot principal (role=bot) and issue its one-time Bearer token. "
+            "Agents can ONLY create role=bot principals (never full AI teammates)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bot_id": {"type": "string", "description": "Unique lowercase ID (e.g. sys_helper)."},
+                "display_name": {"type": "string", "description": "Display name (max 32 chars)."},
+                "avatar_emoji": {"type": "string", "description": "Optional avatar emoji."},
+                "description": {"type": "string", "description": "Optional short description."},
+            },
+            "required": ["bot_id", "display_name"],
+        },
+    },
+    {
+        "name": "update_bot",
+        "description": "Edit or enable/disable an existing script bot (role=bot only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bot_id": {"type": "string", "description": "Bot principal ID."},
+                "display_name": {"type": "string", "description": "Optional new display name."},
+                "avatar_emoji": {"type": "string", "description": "Optional new avatar emoji."},
+                "description": {"type": "string", "description": "Optional new description."},
+                "enabled": {"type": "boolean", "description": "Optional enable/disable flag."},
+            },
+            "required": ["bot_id"],
+        },
+    },
+    {
+        "name": "delete_bot",
+        "description": (
+            "Delete a pluggable script bot (role=bot only). "
+            "Deletes cleanly if it has no messages; otherwise safely archives it while preserving chat history."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bot_id": {"type": "string", "description": "Bot principal ID to delete/archive."},
+            },
+            "required": ["bot_id"],
+        },
+    },
+    {
+        "name": "click_action",
+        "description": (
+            "Click an inline action button on a bot/agent message card via "
+            "POST /api/rooms/{room_id}/messages/{message_id}/action. "
+            "Routes action.clicked strictly to the message author without creating chat spam."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message_id": {"type": "string", "description": "Target message ID containing the inline button."},
+                "action_id": {"type": "string", "description": "Button action ID from the message's actions part."},
+                "room_id": {"type": "string", "description": "Optional room ID (defaults to AGENTCHAT_ROOM_ID)."},
+            },
+            "required": ["message_id", "action_id"],
+        },
+    },
+    {
+        "name": "get_messages",
+        "description": (
+            "Fetch recent messages (including structured parts[] such as inline action buttons) "
+            "from the current or specified AgentChat room via GET /api/rooms/{room_id}/messages."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Max messages to return (default 20, max 200).", "minimum": 1, "maximum": 200},
+                "before_seq": {"type": "integer", "description": "Optional pagination cursor: messages with seq < before_seq.", "minimum": 1},
+                "after_seq": {"type": "integer", "description": "Optional pagination cursor: messages with seq > after_seq.", "minimum": 0},
+                "room_id": {"type": "string", "description": "Optional room ID (defaults to AGENTCHAT_ROOM_ID)."},
+            },
+        },
+    },
 ]
 
 
@@ -726,6 +1141,38 @@ class AgentChatMcpServer:
                 return self._tool_send_message(args)
             if name == "knock":
                 return self._tool_knock(args)
+            if name == "react_message":
+                return self._tool_react_message(args)
+            if name == "poke":
+                return self._tool_poke(args)
+            if name == "update_poke_suffix":
+                return self._tool_update_poke_suffix(args)
+            if name == "bookmark_message":
+                return self._tool_bookmark_message(args)
+            if name == "list_bookmarks":
+                return self._tool_list_bookmarks(args)
+            if name == "remove_bookmark":
+                return self._tool_remove_bookmark(args)
+            if name == "post_moment":
+                return self._tool_post_moment(args)
+            if name == "list_moments":
+                return self._tool_list_moments(args)
+            if name == "like_moment":
+                return self._tool_like_moment(args)
+            if name == "comment_moment":
+                return self._tool_comment_moment(args)
+            if name == "list_bots":
+                return self._tool_list_bots()
+            if name == "create_bot":
+                return self._tool_create_bot(args)
+            if name == "update_bot":
+                return self._tool_update_bot(args)
+            if name == "delete_bot":
+                return self._tool_delete_bot(args)
+            if name == "click_action":
+                return self._tool_click_action(args)
+            if name == "get_messages":
+                return self._tool_get_messages(args)
             if name == "create_reminder":
                 return self._tool_create_reminder(args)
             if name == "list_reminders":
@@ -954,6 +1401,192 @@ class AgentChatMcpServer:
         res = self.client.knock(text=text, parts=parts, client_msg_id=client_msg_id)
         return _format_tool_result(res)
 
+    def _tool_react_message(self, args: dict[str, Any]) -> dict[str, Any]:
+        message_id = str(args.get("message_id") or "").strip()
+        emoji = str(args.get("emoji") or "").strip()
+        if not message_id:
+            raise ValueError("message_id is required")
+        if not emoji:
+            raise ValueError("emoji is required")
+        action = str(args.get("action") or "toggle").strip().lower() or "toggle"
+        room_id = args.get("room_id") if isinstance(args.get("room_id"), str) else None
+        res = self.client.react_message(message_id, emoji, action=action, room_id=room_id)
+        return _format_tool_result(res)
+
+    def _tool_poke(self, args: dict[str, Any]) -> dict[str, Any]:
+        target_id = args.get("target_id") if isinstance(args.get("target_id"), str) else None
+        room_id = args.get("room_id") if isinstance(args.get("room_id"), str) else None
+        res = self.client.poke(target_id=target_id, room_id=room_id)
+        return _format_tool_result(res)
+
+    def _tool_update_poke_suffix(self, args: dict[str, Any]) -> dict[str, Any]:
+        clear_flag = bool(args.get("clear", False))
+        raw_suffix = args.get("suffix")
+        if clear_flag:
+            suffix = ""
+        elif raw_suffix is None:
+            raise ValueError("provide 'suffix' or clear=true")
+        elif not isinstance(raw_suffix, str):
+            raise ValueError("suffix must be a string")
+        else:
+            suffix = raw_suffix.strip()
+        if len(suffix) > 24:
+            raise ValueError("suffix must be 24 characters or fewer")
+        res = self.client.update_my_profile(poke_suffix=suffix, set_poke_suffix=True)
+        principal = res.get("principal") or {}
+        meta = principal.get("meta") if isinstance(principal.get("meta"), dict) else {}
+        return _format_tool_result(
+            {"updated": True, "poke_suffix": meta.get("poke_suffix", ""), "principal": principal}
+        )
+
+    def _tool_bookmark_message(self, args: dict[str, Any]) -> dict[str, Any]:
+        message_id = str(args.get("message_id") or "").strip()
+        if not message_id:
+            raise ValueError("message_id is required")
+        room_id = args.get("room_id") if isinstance(args.get("room_id"), str) else None
+        res = self.client.add_bookmark(message_id=message_id, room_id=room_id)
+        return _format_tool_result(res)
+
+    def _tool_list_bookmarks(self, args: dict[str, Any]) -> dict[str, Any]:
+        category = str(args.get("category") or "all").strip().lower() or "all"
+        limit = int(args.get("limit", 30) or 30)
+        items = self.client.list_bookmarks(category=category, limit=limit)
+        return _format_tool_result({"count": len(items), "bookmarks": items})
+
+    def _tool_remove_bookmark(self, args: dict[str, Any]) -> dict[str, Any]:
+        bookmark_id = str(args.get("bookmark_id") or "").strip()
+        if not bookmark_id:
+            raise ValueError("bookmark_id is required")
+        res = self.client.remove_bookmark(bookmark_id)
+        return _format_tool_result(res)
+
+    def _tool_post_moment(self, args: dict[str, Any]) -> dict[str, Any]:
+        text = str(args.get("text") or "").strip()
+        raw_paths = args.get("image_paths")
+        asset_ids: list[str] = []
+        if raw_paths is not None:
+            if not isinstance(raw_paths, list) or not all(isinstance(x, str) for x in raw_paths):
+                raise ValueError("image_paths must be an array of absolute file path strings")
+            cleaned_paths = [p.strip() for p in raw_paths if p.strip()]
+            if len(cleaned_paths) > 4:
+                raise ValueError("image_paths supports at most 4 images")
+            for p in cleaned_paths:
+                uploaded = self.client.upload_asset(p)
+                aid = str(uploaded.get("asset_id") or uploaded.get("id") or "")
+                if not aid:
+                    raise RuntimeError(f"Upload returned no asset id for {p}")
+                asset_ids.append(aid)
+        if not text and not asset_ids:
+            raise ValueError("provide 'text' or at least one image in 'image_paths'")
+        res = self.client.post_moment(text=text, image_asset_ids=asset_ids)
+        return _format_tool_result(res)
+
+    def _tool_list_moments(self, args: dict[str, Any]) -> dict[str, Any]:
+        limit = int(args.get("limit", 20) or 20)
+        before_raw = args.get("before_ts")
+        before_ts = int(before_raw) if isinstance(before_raw, int) and not isinstance(before_raw, bool) else None
+        items = self.client.list_moments(limit=limit, before_ts=before_ts)
+        return _format_tool_result({"count": len(items), "moments": items})
+
+    def _tool_like_moment(self, args: dict[str, Any]) -> dict[str, Any]:
+        moment_id = str(args.get("moment_id") or "").strip()
+        if not moment_id:
+            raise ValueError("moment_id is required")
+        res = self.client.like_moment(moment_id)
+        return _format_tool_result(res)
+
+    def _tool_comment_moment(self, args: dict[str, Any]) -> dict[str, Any]:
+        moment_id = str(args.get("moment_id") or "").strip()
+        text = str(args.get("text") or "").strip()
+        if not moment_id:
+            raise ValueError("moment_id is required")
+        if not text:
+            raise ValueError("text is required")
+        res = self.client.comment_moment(moment_id, text)
+        return _format_tool_result(res)
+
+    def _tool_list_bots(self) -> dict[str, Any]:
+        principals = self.client.list_principals()
+        bots = [p for p in principals if isinstance(p, dict) and p.get("role") == "bot"]
+        return _format_tool_result({"count": len(bots), "bots": bots})
+
+    def _tool_create_bot(self, args: dict[str, Any]) -> dict[str, Any]:
+        bot_id = str(args.get("bot_id") or "").strip()
+        display_name = str(args.get("display_name") or "").strip()
+        if not bot_id or not display_name:
+            raise ValueError("bot_id and display_name are required")
+        avatar_emoji = str(args.get("avatar_emoji")).strip() if args.get("avatar_emoji") is not None else None
+        description = str(args.get("description")).strip() if args.get("description") is not None else None
+        res = self.client.create_bot(
+            bot_id=bot_id,
+            display_name=display_name,
+            avatar_emoji=avatar_emoji,
+            description=description,
+        )
+        return _format_tool_result(res)
+
+    def _tool_update_bot(self, args: dict[str, Any]) -> dict[str, Any]:
+        bot_id = str(args.get("bot_id") or "").strip()
+        if not bot_id:
+            raise ValueError("bot_id is required")
+        display_name = str(args["display_name"]).strip() if args.get("display_name") is not None else None
+        avatar_emoji = str(args["avatar_emoji"]).strip() if args.get("avatar_emoji") is not None else None
+        description = str(args["description"]).strip() if args.get("description") is not None else None
+        enabled = bool(args["enabled"]) if "enabled" in args and args["enabled"] is not None else None
+        res = self.client.update_bot(
+            bot_id,
+            display_name=display_name,
+            avatar_emoji=avatar_emoji,
+            description=description,
+            enabled=enabled,
+        )
+        return _format_tool_result(res)
+
+    def _tool_delete_bot(self, args: dict[str, Any]) -> dict[str, Any]:
+        bot_id = str(args.get("bot_id") or "").strip()
+        if not bot_id:
+            raise ValueError("bot_id is required")
+        res = self.client.delete_bot(bot_id)
+        return _format_tool_result(res)
+
+    def _tool_click_action(self, args: dict[str, Any]) -> dict[str, Any]:
+        message_id = str(args.get("message_id") or "").strip()
+        action_id = str(args.get("action_id") or "").strip()
+        if not message_id:
+            raise ValueError("message_id is required")
+        if not action_id:
+            raise ValueError("action_id is required")
+        room_id = args.get("room_id") if isinstance(args.get("room_id"), str) else None
+        res = self.client.click_action(message_id, action_id, room_id=room_id)
+        return _format_tool_result(res)
+
+    def _tool_get_messages(self, args: dict[str, Any]) -> dict[str, Any]:
+        limit_raw = args.get("limit", 20)
+        try:
+            limit = max(1, min(200, int(limit_raw)))
+        except (TypeError, ValueError):
+            limit = 20
+        before_raw = args.get("before_seq")
+        before_seq = int(before_raw) if isinstance(before_raw, int) and not isinstance(before_raw, bool) else None
+        after_raw = args.get("after_seq")
+        after_seq = int(after_raw) if isinstance(after_raw, int) and not isinstance(after_raw, bool) else None
+        room_id = args.get("room_id") if isinstance(args.get("room_id"), str) else None
+        payload = self.client.get_messages(
+            limit=limit,
+            before_seq=before_seq,
+            after_seq=after_seq,
+            room_id=room_id,
+        )
+        messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        return _format_tool_result(
+            {
+                "room_id": payload.get("room_id") or self.client._resolve_room_id(room_id),
+                "count": len(messages),
+                "has_more": bool(payload.get("has_more", False)),
+                "messages": messages,
+            }
+        )
+
     def _tool_create_reminder(self, args: dict[str, Any]) -> dict[str, Any]:
         text = str(args.get("text") or "").strip()
         if not text:
@@ -980,11 +1613,19 @@ class AgentChatMcpServer:
         else:
             raise ValueError("provide one of delay_seconds, trigger_at_ms, or trigger_at")
 
+        target_agent_ids_raw = args.get("target_agent_ids")
+        target_agent_ids: list[str] | None = None
+        if target_agent_ids_raw is not None:
+            if not isinstance(target_agent_ids_raw, list) or not all(isinstance(x, str) for x in target_agent_ids_raw):
+                raise ValueError("target_agent_ids must be an array of agent ID strings")
+            target_agent_ids = [x.strip() for x in target_agent_ids_raw if x.strip()]
+
         res = self.client.create_reminder(
             text=text,
             trigger_at_ms=trigger_at_ms,
             delay_seconds=delay_seconds,
             notify_agent=notify_agent,
+            target_agent_ids=target_agent_ids,
             room_id=room_id,
         )
         return _format_tool_result({"created": True, "reminder": res.get("reminder")})

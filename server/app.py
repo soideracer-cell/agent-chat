@@ -355,6 +355,7 @@ def create_app(
     app.router.add_get("/api/me", api["me"])
     app.router.add_patch("/api/me/profile", api["patch_me_profile"])
     app.router.add_patch("/api/me/status", api["patch_me_status"])
+    app.router.add_patch("/api/me/commands", api["patch_me_commands"])
 
     # Pairing & devices
     app.router.add_post("/api/pairing-codes", api["create_pairing_code"])
@@ -365,6 +366,7 @@ def create_app(
     app.router.add_get("/api/principals", api["list_principals"])
     app.router.add_post("/api/principals", api["create_principal"])
     app.router.add_patch("/api/principals/{id}", api["patch_principal"])
+    app.router.add_delete("/api/principals/{id}", api["delete_principal"])
     app.router.add_post("/api/principals/{id}/rotate-token", api["rotate_principal_token"])
     app.router.add_get("/api/rooms", api["list_rooms"])
     app.router.add_post("/api/rooms", api["create_room"])
@@ -376,6 +378,10 @@ def create_app(
     app.router.add_get("/api/rooms/{id}/messages", api["list_messages"])
     app.router.add_post("/api/rooms/{id}/messages", api["send_message"])
     app.router.add_post("/api/rooms/{id}/messages/{msg_id}/retract", api["retract_message"])
+    app.router.add_patch("/api/rooms/{id}/messages/{msg_id}", api["edit_message"])
+    app.router.add_post("/api/rooms/{id}/messages/{msg_id}/action", api["message_action"])
+    app.router.add_post("/api/rooms/{id}/messages/{msg_id}/reactions", api["message_reaction"])
+    app.router.add_post("/api/rooms/{id}/poke", api["poke"])
     app.router.add_get("/api/rooms/{id}/search", api["search_messages"])
     app.router.add_post("/api/rooms/{id}/read", api["mark_read"])
 
@@ -387,9 +393,32 @@ def create_app(
     # Proactive DM-only agent knock (quiet hours + rate limits)
     app.router.add_post("/api/agents/self/knock", api["agent_knock"])
 
-    # Owner read-only + cancel view for active background jobs (never exposes create/exec/logs)
+    # Owner read-only + cancel + redacted tail view for active background jobs (never exposes create/exec/raw paths)
     app.router.add_get("/api/jobs", api["owner_list_jobs"])
+    app.router.add_get("/api/jobs/{job_id}/tail", api["owner_job_tail"])
     app.router.add_post("/api/jobs/{job_id}/cancel", api["owner_cancel_job"])
+
+    # Bookmarks / favorites
+    app.router.add_get("/api/bookmarks", api["list_bookmarks"])
+    app.router.add_post("/api/bookmarks", api["add_bookmark"])
+    app.router.add_delete("/api/bookmarks/{id}", api["remove_bookmark"])
+
+    # Runtime DND / temporary mute settings (overrides config.json knock defaults without mutating config file)
+    app.router.add_get("/api/settings/dnd", api["get_dnd_settings"])
+    app.router.add_patch("/api/settings/dnd", api["patch_dnd_settings"])
+
+    # Storage health, online SQLite backup, and room history export (owner only)
+    app.router.add_get("/api/admin/health-storage", api["storage_health"])
+    app.router.add_post("/api/admin/backup", api["create_backup"])
+    app.router.add_get("/api/rooms/{id}/export", api["export_room"])
+
+    # Wave 3: Moments feed (human + agents, max 4 images, silent updates) & Weekly stats recap
+    app.router.add_get("/api/moments", api["list_moments"])
+    app.router.add_post("/api/moments", api["create_moment"])
+    app.router.add_delete("/api/moments/{id}", api["delete_moment"])
+    app.router.add_post("/api/moments/{id}/like", api["toggle_moment_like"])
+    app.router.add_post("/api/moments/{id}/comments", api["add_moment_comment"])
+    app.router.add_get("/api/stats/weekly", api["weekly_stats"])
 
     # Session handoffs (/new tickets)
     app.router.add_get("/api/handoffs", api["list_handoffs"])

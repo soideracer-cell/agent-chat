@@ -16,7 +16,7 @@
       document.documentElement.setAttribute("data-theme-mode", _d ? "dark" : "light");
     } catch (e) {}
   </script>
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=20261229" />
   <link rel="stylesheet" href="./themes/starlight-neko.css" />
 </head>
 <body>
@@ -112,6 +112,13 @@
           <span id="conn-badge" class="conn-badge" hidden>重连中</span>
         </div>
         <div class="topbar-right">
+          <button id="btn-open-moments" class="icon-btn icon-btn-badge" type="button" aria-label="小窝说说" title="小窝说说">
+            <span class="icon-svg" data-icon="moments"></span>
+            <span id="moments-badge" class="icon-badge icon-badge-dot" hidden></span>
+          </button>
+          <button id="btn-open-bookmarks" class="icon-btn" type="button" aria-label="收藏夹" title="收藏夹">
+            <span class="icon-svg" data-icon="bookmark"></span>
+          </button>
           <button id="btn-pending" class="icon-btn icon-btn-badge" type="button" aria-label="挂着的事" title="挂着的事">
             <span class="icon-svg" data-icon="clock"></span>
             <span id="pending-badge" class="icon-badge" hidden>0</span>
@@ -135,6 +142,31 @@
           <div class="empty-emoji" aria-hidden="true">🌙</div>
           <p class="empty-title">暂无会话好友</p>
           <p class="muted-text">在电脑端 <code>data/config.json</code> 配置 Agent 好友位后即可开聊</p>
+        </div>
+      </main>
+    </section>
+
+    <!-- Dedicated Bot Inbox view (WeChat subscription-style folder for role=bot DM rooms) -->
+    <section id="view-bots" class="view view-rooms" aria-label="机器人">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-bots-back" class="icon-btn" type="button" aria-label="返回消息列表">
+            <span class="icon-svg" data-icon="back"></span>
+          </button>
+          <h1 class="topbar-heading">机器人</h1>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-bots-manage" class="icon-btn" type="button" aria-label="新增机器人" title="新增机器人">
+            <span class="icon-svg" data-icon="plus"></span>
+          </button>
+        </div>
+      </header>
+      <main class="rooms-scroll">
+        <ul id="bots-rooms-list" class="rooms-list" role="list"></ul>
+        <div id="bots-empty" class="empty-state" hidden>
+          <div class="empty-emoji" aria-hidden="true">🤖</div>
+          <p class="empty-title">暂无功能机器人</p>
+          <p class="muted-text">点击右上角 + 或在设备页新建功能 Bot</p>
         </div>
       </main>
     </section>
@@ -431,6 +463,83 @@
           <pre id="native-diag-box" class="native-diag-box" hidden></pre>
         </div>
 
+        <div class="card section-card" id="dnd-card">
+          <div class="section-head">
+            <h2>夜间免打扰与静音</h2>
+            <span id="dnd-status-badge" class="tag tag-muted">加载中…</span>
+          </div>
+          <p class="muted-text" style="margin: 0 0 10px;">
+            仅拦截 Agent 主动 <code>knock</code> 和主动拍一拍通知，不影响你设的定时提醒与正常聊天回复。
+          </p>
+          <div class="dnd-form-row">
+            <label class="dnd-switch-label">
+              <input id="dnd-enabled-toggle" type="checkbox" />
+              <span>启用夜间免打扰</span>
+            </label>
+          </div>
+          <div class="dnd-time-row">
+            <label class="dnd-time-field">
+              <span class="muted-text">开始</span>
+              <input id="dnd-start-input" class="input dnd-time-input" type="time" value="23:00" />
+            </label>
+            <span class="muted-text">→</span>
+            <label class="dnd-time-field">
+              <span class="muted-text">结束</span>
+              <input id="dnd-end-input" class="input dnd-time-input" type="time" value="08:00" />
+            </label>
+            <button id="btn-dnd-save" class="btn btn-primary btn-sm" type="button">保存</button>
+          </div>
+          <div class="dnd-mute-row">
+            <button class="btn btn-secondary btn-sm" type="button" data-mute-min="60">静音 1h</button>
+            <button class="btn btn-secondary btn-sm" type="button" data-mute-min="180">静音 3h</button>
+            <button id="btn-dnd-mute-morning" class="btn btn-secondary btn-sm" type="button">静音到明早</button>
+            <button id="btn-dnd-unmute" class="btn btn-danger-outline btn-sm" type="button" hidden>解除静音</button>
+          </div>
+        </div>
+
+        <div class="card section-card" id="weekly-stats-card">
+          <div class="section-head">
+            <h2>本周时光机</h2>
+            <button id="btn-refresh-weekly-stats" class="btn btn-secondary btn-sm" type="button">刷新</button>
+          </div>
+          <div id="weekly-stats-body" class="weekly-stats-body">
+            <p class="muted-text" style="margin: 0;">加载过去 7 天小窝回顾…</p>
+          </div>
+        </div>
+
+        <div class="card section-card" id="storage-health-card">
+          <div class="section-head">
+            <h2>数据健康与备份</h2>
+            <span id="storage-msg-badge" class="tag tag-muted">—</span>
+          </div>
+          <div class="info-list">
+            <div class="info-row">
+              <span class="muted-text">数据库（含 WAL）</span>
+              <span id="storage-db-size" class="text-mono-sm">—</span>
+            </div>
+            <div class="info-row">
+              <span class="muted-text">附件仓库占用</span>
+              <span id="storage-assets-size" class="text-mono-sm">—</span>
+            </div>
+            <div class="info-row">
+              <span class="muted-text">所在磁盘剩余</span>
+              <span id="storage-disk-free" class="text-mono-sm">—</span>
+            </div>
+            <div class="info-row">
+              <span class="muted-text">最近备份</span>
+              <span id="storage-last-backup" class="text-mono-sm">尚未备份</span>
+            </div>
+          </div>
+          <div class="section-actions">
+            <button id="btn-create-backup" class="btn btn-primary btn-sm" type="button">立即在线备份</button>
+          </div>
+          <div class="export-row">
+            <select id="export-room-select" class="input export-select" aria-label="选择导出房间"></select>
+            <button id="btn-export-md" class="btn btn-secondary btn-sm" type="button">导出 MD</button>
+            <button id="btn-export-json" class="btn btn-secondary btn-sm" type="button">导出 JSON</button>
+          </div>
+        </div>
+
         <div class="card section-card">
           <div class="section-head">
             <h2>Agent 好友位管理</h2>
@@ -476,6 +585,31 @@
       </div>
     </div>
 
+    <!-- Markdown / Plain Text Preview overlay (Wave 1) -->
+    <div id="doc-preview" class="doc-preview" hidden role="dialog" aria-modal="true" aria-label="文档预览">
+      <div class="topbar doc-preview-topbar">
+        <button id="btn-doc-preview-close" class="icon-btn" type="button" aria-label="关闭预览">
+          <span class="icon-svg" data-icon="back"></span>
+        </button>
+        <div class="doc-preview-title-wrap">
+          <div id="doc-preview-name" class="doc-preview-name">文档预览</div>
+          <div id="doc-preview-meta" class="doc-preview-meta"></div>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-doc-preview-mode" class="btn btn-secondary btn-sm doc-preview-mode-btn" type="button" hidden>原文</button>
+          <button id="btn-doc-preview-copy" class="icon-btn" type="button" aria-label="复制全文" title="复制全文">
+            <span class="icon-svg" data-icon="copy"></span>
+          </button>
+          <a id="doc-preview-download" class="icon-btn" download aria-label="下载文件" title="下载">
+            <span class="icon-svg" data-icon="download"></span>
+          </a>
+        </div>
+      </div>
+      <div id="doc-preview-scroll" class="doc-preview-scroll">
+        <div id="doc-preview-body" class="doc-preview-body"></div>
+      </div>
+    </div>
+
     <!-- /model switcher bottom sheet (T6.1) -->
     <div id="model-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="切换模型">
       <div class="sheet-panel">
@@ -509,9 +643,10 @@
       </div>
     </div>
 
-    <!-- Message long-press / context action menu (T6.2) -->
+    <!-- Message long-press / context action menu (T6.2 + Wave 1 reactions/poke) -->
     <div id="msg-menu" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="消息操作">
       <div class="sheet-panel sheet-panel-compact">
+        <div id="msg-menu-reactions" class="menu-reactions" role="group" aria-label="快速回应"></div>
         <div id="msg-menu-preview" class="menu-preview"></div>
         <div class="menu-list">
           <button id="btn-menu-copy" class="menu-item" type="button">
@@ -521,6 +656,18 @@
           <button id="btn-menu-reply" class="menu-item" type="button">
             <span class="icon-svg" data-icon="reply"></span>
             <span>引用回复</span>
+          </button>
+          <button id="btn-menu-bookmark" class="menu-item" type="button">
+            <span class="icon-svg" data-icon="bookmark"></span>
+            <span id="btn-menu-bookmark-label">收藏消息</span>
+          </button>
+          <button id="btn-menu-poke" class="menu-item" type="button" hidden>
+            <span class="icon-svg" data-icon="poke"></span>
+            <span>戳一戳</span>
+          </button>
+          <button id="btn-menu-poke-wake" class="menu-item" type="button" hidden>
+            <span class="icon-svg" data-icon="sparkles"></span>
+            <span>戳醒 TA（立即回应）</span>
           </button>
           <button id="btn-menu-forward" class="menu-item" type="button">
             <span class="icon-svg" data-icon="forward"></span>
@@ -645,6 +792,19 @@
         </div>
         <div class="sheet-body sheet-form">
           <form id="create-agent-form" class="sheet-form">
+            <div class="field">
+              <span class="field-label">好友类型</span>
+              <div class="segmented-toggle" role="radiogroup" aria-label="好友类型">
+                <label class="seg-option">
+                  <input type="radio" name="create-agent-role" value="agent" checked />
+                  <span>AI 伙伴</span>
+                </label>
+                <label class="seg-option">
+                  <input type="radio" name="create-agent-role" value="bot" />
+                  <span>功能 Bot</span>
+                </label>
+              </div>
+            </div>
             <label class="field">
               <span class="field-label">唯一 ID（小写字母/数字/_/-）</span>
               <input id="create-agent-id" class="input input-mono" style="text-transform: none;" type="text" placeholder="例如：deepseek_fish" pattern="[a-z0-9][a-z0-9_-]{0,63}" autocapitalize="none" spellcheck="false" required />
@@ -677,6 +837,63 @@
       </div>
     </div>
 
+    <!-- Edit / Manage Agent or Bot sheet -->
+    <div id="edit-agent-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="管理好友 / Bot">
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 id="edit-agent-title" class="sheet-title">管理好友 / Bot</h2>
+          <button id="btn-edit-agent-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+        <div class="sheet-body sheet-form">
+          <form id="edit-agent-form" class="sheet-form">
+            <div class="muted-text text-mono-sm" id="edit-agent-id-label"></div>
+            <div class="field">
+              <span class="field-label">好友类型</span>
+              <div class="segmented-toggle" role="radiogroup" aria-label="好友类型">
+                <label class="seg-option">
+                  <input type="radio" name="edit-agent-role" value="agent" />
+                  <span>AI 伙伴</span>
+                </label>
+                <label class="seg-option">
+                  <input type="radio" name="edit-agent-role" value="bot" />
+                  <span>功能 Bot</span>
+                </label>
+              </div>
+            </div>
+            <label class="field">
+              <span class="field-label">昵称</span>
+              <input id="edit-agent-name" class="input" type="text" maxlength="32" required />
+            </label>
+            <label class="field">
+              <span class="field-label">头像 Emoji</span>
+              <input id="edit-agent-emoji" class="input" type="text" maxlength="8" />
+            </label>
+            <label class="field">
+              <span class="field-label">简介</span>
+              <input id="edit-agent-desc" class="input" type="text" maxlength="120" />
+            </label>
+            <label class="dnd-switch-label">
+              <input id="edit-agent-enabled" type="checkbox" checked />
+              <span>启用该好友 / Bot</span>
+            </label>
+            <div id="edit-agent-cmds-box" class="muted-text small" hidden></div>
+            <div class="section-actions">
+              <button class="btn btn-primary btn-sm" type="submit">保存修改</button>
+              <button id="btn-edit-agent-rotate" class="btn btn-secondary btn-sm" type="button">重置 Token</button>
+              <button id="btn-edit-agent-delete" class="btn btn-danger-outline btn-sm" type="button">删除</button>
+            </div>
+          </form>
+          <div id="edit-agent-token-box" class="new-pair-box" hidden>
+            <div class="field-label" style="color: var(--warning);">新 Token 仅展示这一次，请立即复制保存：</div>
+            <div id="edit-agent-new-token" class="agent-token-box"></div>
+            <button id="btn-copy-edit-token" class="btn btn-primary btn-sm" type="button">复制新 Token</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Pending Tasks & Reminders sheet (心愿 2: 挂着的事) -->
     <div id="pending-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="挂着的事">
       <div class="sheet-panel">
@@ -703,11 +920,99 @@
           <div class="pending-section">
             <div class="pending-section-head">
               <span class="pending-section-title">待触发提醒</span>
-              <span id="pending-reminders-count" class="tag tag-muted">0</span>
+              <div class="pending-section-actions">
+                <span id="pending-reminders-count" class="tag tag-muted">0</span>
+                <button id="btn-pending-add-rem" class="icon-btn icon-btn-sm" type="button" aria-label="新建提醒" title="新建提醒">
+                  <span class="icon-svg" data-icon="plus"></span>
+                </button>
+              </div>
             </div>
+            <form id="pending-add-rem-form" class="pending-add-form" hidden>
+              <input id="pending-rem-text" class="input" type="text" maxlength="500" placeholder="提醒内容，例如：关火/收衣服…" required />
+              <div class="pending-rem-room-row">
+                <span class="muted small">发送到</span>
+                <select id="pending-rem-room" class="input pending-rem-room-select" aria-label="目标房间"></select>
+              </div>
+              <div class="pending-rem-presets">
+                <button type="button" class="btn-chip" data-rem-delay="600">10分钟后</button>
+                <button type="button" class="btn-chip" data-rem-delay="1800">30分钟后</button>
+                <button type="button" class="btn-chip" data-rem-delay="3600">1小时后</button>
+                <button type="button" class="btn-chip" id="btn-rem-preset-morning">明早 09:00</button>
+              </div>
+              <input id="pending-rem-datetime" class="input" type="datetime-local" aria-label="自定义提醒时间" />
+              <label class="dnd-switch-label">
+                <input id="pending-rem-wake" type="checkbox" />
+                <span>到点同时叫醒 Agent</span>
+              </label>
+              <div id="pending-rem-targets-wrap" class="pending-rem-targets-wrap" hidden>
+                <span class="muted small">群聊唤醒</span>
+                <div id="pending-rem-targets" class="pending-rem-targets"></div>
+              </div>
+              <div class="section-actions">
+                <button class="btn btn-primary btn-sm" type="submit">添加提醒</button>
+                <button id="btn-pending-rem-cancel" class="btn btn-secondary btn-sm" type="button">收起</button>
+              </div>
+            </form>
             <ul id="pending-reminders-list" class="pending-list"></ul>
             <div id="pending-reminders-empty" class="pending-empty" hidden>暂无待触发的提醒</div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bookmarks / Favorites sheet (Wave 2) -->
+    <div id="bookmarks-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="收藏夹">
+      <div class="sheet-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title">收藏夹</h2>
+          <button id="btn-bookmarks-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+            <span class="icon-svg" data-icon="close"></span>
+          </button>
+        </div>
+        <div class="sheet-body bookmarks-body">
+          <div id="bookmarks-filter-bar" class="bookmarks-filters" role="tablist" aria-label="按类型筛选">
+            <button type="button" class="sticker-tab is-active" data-bmk-cat="all">全部</button>
+            <button type="button" class="sticker-tab" data-bmk-cat="text">文字</button>
+            <button type="button" class="sticker-tab" data-bmk-cat="image">图片</button>
+            <button type="button" class="sticker-tab" data-bmk-cat="video">视频</button>
+            <button type="button" class="sticker-tab" data-bmk-cat="file">文件</button>
+            <button type="button" class="sticker-tab" data-bmk-cat="voice">语音</button>
+          </div>
+          <ul id="bookmarks-list" class="bookmarks-list" role="list"></ul>
+          <div id="bookmarks-empty" class="pending-empty" hidden>暂无收藏消息，长按任意气泡即可收藏</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Moments / QQ-Space style feed sheet (Wave 3, max 4 images) -->
+    <div id="moments-sheet" class="sheet-backdrop" hidden role="dialog" aria-modal="true" aria-label="小窝说说">
+      <div class="sheet-panel moments-panel">
+        <div class="sheet-head">
+          <h2 class="sheet-title">小窝说说</h2>
+          <div class="pending-head-actions">
+            <button id="btn-moments-refresh" class="icon-btn icon-btn-sm" type="button" aria-label="刷新说说">
+              <span class="icon-svg" data-icon="refresh"></span>
+            </button>
+            <button id="btn-moments-close" class="icon-btn icon-btn-sm" type="button" aria-label="关闭">
+              <span class="icon-svg" data-icon="close"></span>
+            </button>
+          </div>
+        </div>
+        <div class="sheet-body moments-body">
+          <form id="moments-composer" class="moments-composer">
+            <textarea id="moments-text-input" class="input moments-textarea" rows="2" maxlength="2000" placeholder="记一条此刻的小念头、截图或发现…"></textarea>
+            <div id="moments-img-previews" class="moments-img-previews" hidden></div>
+            <div class="moments-composer-actions">
+              <label class="btn btn-secondary btn-sm moments-pick-btn">
+                <span class="icon-svg" data-icon="image" style="width:15px;height:15px;"></span>
+                <span id="moments-pick-label">配图 (0/4)</span>
+                <input id="moments-file-input" type="file" accept="image/*" multiple hidden />
+              </label>
+              <button id="btn-moments-post" class="btn btn-primary btn-sm" type="submit">发布说说</button>
+            </div>
+          </form>
+          <div id="moments-list" class="moments-list"></div>
+          <div id="moments-empty" class="pending-empty" hidden>还没有说说，发第一条留个念吧</div>
         </div>
       </div>
     </div>

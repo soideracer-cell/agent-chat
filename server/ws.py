@@ -375,6 +375,7 @@ class WsHub:
         source: str | None = None,
         wake_agent: bool = False,
         job_meta: dict[str, Any] | None = None,
+        poke_meta: dict[str, Any] | None = None,
     ) -> None:
         sender_id = str(message["sender_id"])
         room_id = str(room_row["id"])
@@ -418,6 +419,8 @@ class WsHub:
             base_payload["wake_agent"] = True
         if isinstance(job_meta, dict):
             base_payload["job_meta"] = job_meta
+        if isinstance(poke_meta, dict):
+            base_payload["poke_meta"] = poke_meta
 
         for member_id in recipients:
             clients = list(self._connections.get(member_id, ()))
@@ -449,6 +452,22 @@ class WsHub:
             {
                 "type": "message.updated",
                 "message": message,
+            },
+        )
+
+    async def broadcast_message_reactions_updated(
+        self,
+        room_row: Any,
+        message_id: str,
+        reactions: list[dict[str, Any]],
+    ) -> None:
+        await self.send_to_room(
+            room_row,
+            {
+                "type": "message.reactions.updated",
+                "room_id": str(room_row["id"]),
+                "message_id": message_id,
+                "reactions": reactions,
             },
         )
 
@@ -490,6 +509,18 @@ class WsHub:
         for target_id in list(self._connections.keys()):
             for client in list(self._connections.get(target_id, ())):
                 await self._send_json(client, event)
+
+    async def broadcast_moment_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Broadcast lightweight moment feed changes to all connected clients (silent, no agent wake)."""
+        event = {"type": event_type, **payload}
+        for target_id in list(self._connections.keys()):
+            for client in list(self._connections.get(target_id, ())):
+                await self._send_json(client, event)
+
+    async def broadcast_action_clicked(self, target_principal_id: str, payload: dict[str, Any]) -> None:
+        """Send an interactive message button click strictly to the message author bot/agent."""
+        event = {"type": "action.clicked", **payload}
+        await self.send_to_principal(target_principal_id, event)
 
     def schedule_status_expiry(self, principal_id: str, expires_at_ms: int | None) -> None:
         """Schedule automatic status clearing & broadcast when TTL expires."""

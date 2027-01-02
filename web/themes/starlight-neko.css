@@ -323,3 +323,115 @@
 :root[data-theme="starlight-neko-light"] .md-table thead th {
   background: #f0e6fb;
 }
+
+/* Wave 3: Deep Sea Big Fat Fish (深海大肥鱼蓝) */
+:root[data-theme="deep-sea-fish"] {
+  color-scheme: dark;
+
+  --bg: #081623;
+  --surface: #0e2234;
+  --surface-alt: #143047;
+  --surface-elevated: #122a3f;
+  --fg: #e7f6ff;
+  --fg-secondary: #aecae0;
+  --muted: #7699b5;
+  --border: #1c3f59;
+  --divider: #153249;
+
+  --accent: #22b8cf;
+  --accent-hover: #3bc9db;
+  --accent-soft: rgba(34, 184, 207, 0.18);
+  --accent-fg: #04131c;
+
+  --bubble-self: #0d6e8c;
+  --bubble-self-bg: linear-gradient(135deg, #0b7285 0%, #1971c2 100%);
+  --bubble-self-fg: #f0fbff;
+  --bubble-self-muted: rgba(230, 248, 255, 0.78);
+  --bubble-peer: #11293d;
+  --bubble-peer-fg: #e7f6ff;
+  --bubble-peer-border: #1d435f;
+
+  --notice-bg: rgba(56, 189, 248, 0.14);
+  --notice-fg: #99d5ee;
+
+  --danger: #ff7b7b;
+  --danger-soft: rgba(255, 123, 123, 0.16);
+  --success: #38d9a9;
+  --warning: #ffd43b;
+
+  --code-bg: #091826;
+  --code-fg: #d7f3ff;
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.28);
+
+  --shadow-sm: 0 2px 6px rgba(0, 10, 20, 0.35);
+  --shadow-md: 0 10px 28px rgba(0, 10, 20, 0.5);
+}
+
+:root[data-theme="deep-sea-fish"] .topbar {
+  background: linear-gradient(180deg, #0e2538 0%, #0b1d2e 100%);
+  border-bottom: 1px solid #1d425e;
+}
+
+:root[data-theme="deep-sea-fish"] .msg-row.is-self .msg-bubble {
+  background: var(--bubble-self-bg);
+}
+
+:root[data-theme="deep-sea-fish"] .brand-dot {
+  color: #38d9a9;
+}
+
+/* Wave 3: Warm Rice Paper (护眼暖米纸) */
+:root[data-theme="warm-paper"] {
+  color-scheme: light;
+
+  --bg: #f5ecdc;
+  --surface: #fffaf0;
+  --surface-alt: #efe3ce;
+  --surface-elevated: #fffdf7;
+  --fg: #34271b;
+  --fg-secondary: #5c4938;
+  --muted: #8c7660;
+  --border: #e0d0b8;
+  --divider: #e8dac4;
+
+  --accent: #b86b2d;
+  --accent-hover: #9f5820;
+  --accent-soft: rgba(184, 107, 45, 0.13);
+  --accent-fg: #fffaf2;
+
+  --bubble-self: #b86b2d;
+  --bubble-self-bg: linear-gradient(135deg, #c27435 0%, #a55b22 100%);
+  --bubble-self-fg: #fffaf2;
+  --bubble-self-muted: rgba(255, 248, 236, 0.8);
+  --bubble-peer: #fffcf5;
+  --bubble-peer-fg: #34271b;
+  --bubble-peer-border: #e2d3bd;
+
+  --notice-bg: rgba(140, 118, 96, 0.14);
+  --notice-fg: #6b5642;
+
+  --danger: #c93b3b;
+  --danger-soft: rgba(201, 59, 59, 0.12);
+  --success: #2f7d4d;
+  --warning: #b36b00;
+
+  --code-bg: #efe3ce;
+  --code-fg: #34271b;
+  --bubble-self-code-bg: rgba(0, 0, 0, 0.16);
+
+  --shadow-sm: 0 1px 4px rgba(84, 58, 28, 0.08);
+  --shadow-md: 0 8px 22px rgba(84, 58, 28, 0.14);
+}
+
+:root[data-theme="warm-paper"] .topbar {
+  background: linear-gradient(180deg, #fffdf7 0%, #f8f0e1 100%);
+  border-bottom: 1px solid #e0d0b8;
+}
+
+:root[data-theme="warm-paper"] .msg-row.is-self .msg-bubble {
+  background: var(--bubble-self-bg);
+}
+
+:root[data-theme="warm-paper"] .brand-dot {
+  color: #b86b2d;
+}

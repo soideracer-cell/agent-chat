@@ -16,6 +16,8 @@ const ICONS = {
   image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>',
   file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>',
+  alert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg>',
   devices: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="14" height="10" rx="2"/><path d="M6 18h6M9 14v4"/><rect x="16" y="9" width="6" height="11" rx="1.5"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
   qr: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM19 14h2v2h-2zM14 19h2v2h-2zM18 18h3v3h-3z"/></svg>',
@@ -34,7 +36,141 @@ const ICONS = {
   cpu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v5M15 1v5M9 18v5M15 18v5M1 9h5M1 15h5M18 9h5M18 15h5"/></svg>',
   users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
   clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  poke: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2a8 8 0 0 1-8-8v-2"/></svg>',
+  bookmark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
+  moments: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18"/><path d="M12 8l1.2 2.8L16 12l-2.8 1.2L12 16l-1.2-2.8L8 12l2.8-1.2z"/></svg>',
+  heart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>',
 };
+
+export const REACTION_EMOJIS = [
+  "❤️", "😂", "👍", "🐾", "🐟", "🥰",
+  "🆗", "🫡", "👌", "✅", "🙏", "👀",
+  "🤣", "😭", "😮", "🤯", "🥺", "😡",
+  "🤔", "🫠", "😅", "🙄", "😴", "👎",
+  "👏", "🎉", "🔥", "✨", "💯", "😎",
+  "📌", "❓",
+];
+const VIDEO_LARGE_WARN_BYTES = 25 * 1024 * 1024;
+
+export function isVideoFilePart(part) {
+  if (!part || part.type !== "file") return false;
+  const mime = String(part.mime_type || "").toLowerCase();
+  if (mime === "video/mp4" || mime === "video/webm") return true;
+  const name = String(part.name || "").toLowerCase();
+  return name.endsWith(".mp4") || name.endsWith(".webm");
+}
+
+export function getTextPreviewKind(part) {
+  if (!part || part.type !== "file") return null;
+  const mime = String(part.mime_type || "").toLowerCase();
+  const name = String(part.name || "").toLowerCase();
+  if (mime === "text/markdown" || name.endsWith(".md") || name.endsWith(".markdown")) return "markdown";
+  if (mime === "text/plain" || name.endsWith(".txt")) return "text";
+  return null;
+}
+
+export function triggerHaptic(durationMs = 32) {
+  if (typeof window === "undefined") return;
+  const ms = Math.max(5, Math.min(120, Math.round(Number(durationMs) || 32)));
+  try {
+    if (window.AgentChatNative && typeof window.AgentChatNative.vibrate === "function") {
+      if (window.AgentChatNative.vibrate(ms)) return;
+    }
+  } catch {
+    // Fall through to Web Vibration API
+  }
+  try {
+    navigator.vibrate?.(ms);
+  } catch {
+    // Ignore unsupported vibration
+  }
+}
+
+export function triggerAvatarBounce(principalId, { vibrate = true } = {}) {
+  if (!principalId || typeof document === "undefined") return;
+  const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(principalId) : principalId;
+  const nodes = document.querySelectorAll(`[data-avatar-for="${escaped}"]`);
+  nodes.forEach((node) => {
+    node.classList.remove("is-poking");
+    void node.offsetWidth;
+    node.classList.add("is-poking");
+    setTimeout(() => node.classList.remove("is-poking"), 520);
+  });
+  if (vibrate && typeof document !== "undefined" && document.visibilityState === "visible") {
+    triggerHaptic(32);
+  }
+}
+
+export function attachDoubleTapHandler(el, handler) {
+  if (!el || typeof handler !== "function") return;
+  let lastTapAt = 0;
+  let lastTouchHandledAt = 0;
+  el.addEventListener("pointerup", (ev) => {
+    if (ev.pointerType !== "touch") return;
+    const now = Date.now();
+    if (now - lastTapAt <= 320 && now - lastTouchHandledAt > 450) {
+      lastTapAt = 0;
+      lastTouchHandledAt = now;
+      ev.stopPropagation();
+      handler(ev);
+    } else {
+      lastTapAt = now;
+    }
+  });
+  el.addEventListener("dblclick", (ev) => {
+    if (Date.now() - lastTouchHandledAt < 500) return;
+    ev.stopPropagation();
+    handler(ev);
+  });
+}
+
+function buildReactionsEl(msg, myPrincipalId, onToggleReaction) {
+  const list = Array.isArray(msg?.reactions) ? msg.reactions : [];
+  if (!list.length) return null;
+  const wrap = document.createElement("div");
+  wrap.className = "msg-reactions";
+  for (const item of list) {
+    if (!item || !item.emoji || !Number(item.count)) continue;
+    const pids = Array.isArray(item.principal_ids) ? item.principal_ids : [];
+    const mine = Boolean(myPrincipalId && pids.includes(myPrincipalId));
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = `reaction-pill${mine ? " is-mine" : ""}`;
+    pill.setAttribute("aria-pressed", mine ? "true" : "false");
+    pill.title = mine ? "点击取消" : "点击同款回应";
+    const emSpan = document.createElement("span");
+    emSpan.textContent = String(item.emoji);
+    const cntSpan = document.createElement("span");
+    cntSpan.textContent = String(item.count);
+    pill.append(emSpan, cntSpan);
+    if (typeof onToggleReaction === "function") {
+      pill.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onToggleReaction(msg.id, String(item.emoji));
+      });
+    }
+    wrap.appendChild(pill);
+  }
+  return wrap.children.length ? wrap : null;
+}
+
+export function updateReactionsInPlace(rowEl, msg, myPrincipalId, onToggleReaction) {
+  if (!rowEl) return false;
+  const col = rowEl.querySelector(".msg-col");
+  if (!col) return false;
+  const oldWrap = col.querySelector(".msg-reactions");
+  const nextWrap = buildReactionsEl(msg, myPrincipalId, onToggleReaction);
+  if (oldWrap && nextWrap) {
+    oldWrap.replaceWith(nextWrap);
+  } else if (oldWrap && !nextWrap) {
+    oldWrap.remove();
+  } else if (!oldWrap && nextWrap) {
+    const meta = col.querySelector(".msg-meta");
+    if (meta) col.insertBefore(nextWrap, meta);
+    else col.appendChild(nextWrap);
+  }
+  return true;
+}
 
 export function hydrateIcons(root = document) {
   root.querySelectorAll("[data-icon]").forEach((el) => {
@@ -50,6 +186,139 @@ export function createIconSpan(name) {
   span.className = "icon-svg";
   span.innerHTML = ICONS[name] || "";
   return span;
+}
+
+const downloadResetTimers = new WeakMap();
+
+export async function runDownloadWithFeedback(
+  el,
+  { path, filename, api, onToast, labelEl = null, baseLabel = "", compact = true } = {}
+) {
+  if (!el || !api || !path) return;
+  if (el.dataset.dlState === "loading") {
+    if (typeof onToast === "function") onToast("正在下载中…");
+    return;
+  }
+
+  const prevTimer = downloadResetTimers.get(el);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    downloadResetTimers.delete(el);
+  }
+
+  const safeName = filename || "file";
+  const initialLabel = labelEl ? (baseLabel || labelEl.textContent || "") : "";
+  const iconEl = el.querySelector(".icon-svg");
+  let pctEl = el.querySelector(".dl-pct");
+
+  const setIcon = (name) => {
+    if (!iconEl) return;
+    iconEl.classList.remove("dl-spinner");
+    iconEl.innerHTML = ICONS[name] || "";
+  };
+
+  const setSpinner = () => {
+    if (!iconEl) return;
+    iconEl.innerHTML = "";
+    iconEl.classList.add("dl-spinner");
+  };
+
+  const restore = () => {
+    downloadResetTimers.delete(el);
+    delete el.dataset.dlState;
+    el.classList.remove("is-downloading", "is-downloaded", "is-download-failed");
+    el.removeAttribute("aria-busy");
+    if (pctEl) {
+      pctEl.remove();
+      pctEl = null;
+    }
+    setIcon("download");
+    if (labelEl) {
+      labelEl.textContent = initialLabel;
+    }
+  };
+
+  el.dataset.dlState = "loading";
+  el.classList.remove("is-downloaded", "is-download-failed");
+  el.classList.add("is-downloading");
+  el.setAttribute("aria-busy", "true");
+  setSpinner();
+  if (labelEl) {
+    labelEl.textContent = "正在下载…";
+  }
+
+  const updateProgress = (info) => {
+    if (el.dataset.dlState !== "loading") return;
+    const pct = info && Number.isFinite(info.percent) ? Math.max(0, Math.min(100, Math.round(info.percent))) : null;
+    const loaded = Number(info?.loaded) || 0;
+    const total = Number(info?.total) || -1;
+
+    if (labelEl) {
+      if (pct !== null && total > 0) {
+        labelEl.textContent = `正在下载 ${pct}%（${formatBytes(loaded)} / ${formatBytes(total)}）`;
+      } else if (loaded > 0) {
+        labelEl.textContent = `正在下载 ${formatBytes(loaded)}`;
+      } else {
+        labelEl.textContent = "正在下载…";
+      }
+      return;
+    }
+
+    if (compact) {
+      if (pct !== null) {
+        if (!pctEl) {
+          pctEl = document.createElement("span");
+          pctEl.className = "dl-pct";
+          el.appendChild(pctEl);
+        }
+        pctEl.textContent = `${pct}%`;
+      }
+    }
+  };
+
+  try {
+    const res = await api.downloadFile(path, safeName, { onProgress: updateProgress });
+    if (pctEl) {
+      pctEl.remove();
+      pctEl = null;
+    }
+    el.dataset.dlState = "done";
+    el.classList.remove("is-downloading");
+    el.classList.add("is-downloaded");
+    el.removeAttribute("aria-busy");
+    setIcon("check");
+
+    if (res?.legacy) {
+      if (labelEl) labelEl.textContent = "已开始下载…";
+      if (typeof onToast === "function") onToast("已开始下载，请留意完成提示");
+    } else if (res?.via === "browser" || res?.via === "blob") {
+      if (labelEl) labelEl.textContent = initialLabel ? `已触发下载 · ${initialLabel}` : "已触发下载";
+      if (typeof onToast === "function") onToast("已开始下载");
+    } else {
+      const saved = res?.savedName || safeName;
+      if (labelEl) labelEl.textContent = initialLabel ? `已保存 · ${initialLabel}` : "已保存";
+      if (typeof onToast === "function") onToast(`已保存到 下载/AgentChat/${saved}`);
+    }
+    downloadResetTimers.set(el, setTimeout(restore, 2600));
+  } catch (err) {
+    if (pctEl) {
+      pctEl.remove();
+      pctEl = null;
+    }
+    el.dataset.dlState = "error";
+    el.classList.remove("is-downloading");
+    el.classList.add("is-download-failed");
+    el.removeAttribute("aria-busy");
+    setIcon("alert");
+    const reason = err?.message || "network_error";
+    if (labelEl) {
+      labelEl.textContent = "下载失败，点击重试";
+    }
+    if (typeof onToast === "function") {
+      onToast(`下载失败：${reason}`);
+    }
+    downloadResetTimers.set(el, setTimeout(restore, 3500));
+  }
 }
 
 export function formatTimeShort(tsMs) {
@@ -477,6 +746,10 @@ export function buildMessageRow(msg, ctx) {
     onRetry,
     onDiscard,
     onContextMenu,
+    onToggleReaction,
+    onPokePrincipal,
+    onPreviewDoc,
+    onActionClick,
   } = ctx;
 
   const senderPrincipal = isGroup
@@ -537,7 +810,12 @@ export function buildMessageRow(msg, ctx) {
   row.dataset.seq = String(msg.seq ?? "");
 
   if (!isSelf) {
-    row.appendChild(createAvatarEl(senderPrincipal, api, { small: true }));
+    const avatarEl = createAvatarEl(senderPrincipal, api, { small: true });
+    if (typeof onPokePrincipal === "function" && senderPrincipal?.id) {
+      avatarEl.title = `双击拍一拍「${senderPrincipal.display_name || senderPrincipal.id}」`;
+      attachDoubleTapHandler(avatarEl, () => onPokePrincipal(senderPrincipal));
+    }
+    row.appendChild(avatarEl);
   }
 
   const col = document.createElement("div");
@@ -548,6 +826,12 @@ export function buildMessageRow(msg, ctx) {
     const senderNameEl = document.createElement("div");
     senderNameEl.className = "msg-sender-name";
     senderNameEl.textContent = senderPrincipal?.display_name || msg.sender_id || "成员";
+    if (senderPrincipal?.role === "bot") {
+      const botTag = document.createElement("span");
+      botTag.className = "bot-role-badge";
+      botTag.textContent = "BOT";
+      senderNameEl.appendChild(botTag);
+    }
     col.appendChild(senderNameEl);
   }
 
@@ -725,40 +1009,159 @@ export function buildMessageRow(msg, ctx) {
         flushInlineFlow();
         const hasAsset = Boolean(part.asset_id);
         const path = hasAsset ? api.assetPath(part.asset_id) : "";
-        const card = document.createElement(hasAsset ? "a" : "div");
-        card.className = "part-file";
-        if (hasAsset) {
-          card.href = api.useCookie ? api.buildUrl(path) : "#";
-          card.download = part.name || "file";
-          card.addEventListener("click", async (ev) => {
-            if (!api.useCookie) {
-              ev.preventDefault();
-              try {
-                await api.downloadFile(path, part.name || "file");
-              } catch {
-                onCopyToast("下载失败");
+        const bindDownloadClick = (anchor, { labelEl = null, baseLabel = "", compact = true } = {}) => {
+          anchor.href = api.useCookie ? api.buildUrl(path) : "#";
+          anchor.download = part.name || "file";
+          anchor.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+            runDownloadWithFeedback(anchor, {
+              path,
+              filename: part.name || "file",
+              api,
+              onToast: onCopyToast,
+              labelEl,
+              baseLabel,
+              compact,
+            });
+          });
+        };
+
+        if (hasAsset && isVideoFilePart(part)) {
+          const vWrap = document.createElement("div");
+          vWrap.className = "part-video";
+
+          const sizeBytes = Number(part.size_bytes) || 0;
+          const poster = document.createElement("button");
+          poster.type = "button";
+          poster.className = "video-poster";
+          const circle = document.createElement("span");
+          circle.className = "video-play-circle";
+          circle.appendChild(createIconSpan("play"));
+          const hint = document.createElement("span");
+          hint.className = "video-poster-hint";
+          hint.textContent =
+            !api.useCookie && sizeBytes > VIDEO_LARGE_WARN_BYTES
+              ? `点击加载播放（${formatBytes(sizeBytes)}，较大建议下载）`
+              : `点击加载视频 · ${formatBytes(sizeBytes)}`;
+          poster.append(circle, hint);
+
+          poster.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            if (poster.disabled) return;
+            poster.disabled = true;
+            hint.textContent = api.useCookie ? "正在加载播放器…" : "正在缓冲视频…";
+            try {
+              const video = document.createElement("video");
+              video.className = "video-player";
+              video.controls = true;
+              video.playsInline = true;
+              video.preload = "metadata";
+              if (api.useCookie) {
+                // Same-origin cookie mode uses native HTTP Range 206 streaming directly.
+                video.src = api.buildUrl(path);
+              } else {
+                // APK Bearer mode avoids URL query tokens; fetch authenticated blob on demand.
+                video.src = await api.resolveMediaUrl(path);
               }
+              poster.replaceWith(video);
+              try {
+                await video.play();
+              } catch {
+                // Autoplay may be blocked on some WebViews; native controls remain ready.
+              }
+            } catch {
+              poster.disabled = false;
+              hint.textContent = "加载失败，点击重试或点右下角下载";
+              onCopyToast("视频加载失败");
             }
           });
+
+          const metaRow = document.createElement("div");
+          metaRow.className = "video-meta-row";
+          const info = document.createElement("div");
+          info.className = "video-meta-info";
+          const vname = document.createElement("span");
+          vname.className = "video-meta-name";
+          vname.textContent = part.name || "视频";
+          const vsize = document.createElement("span");
+          vsize.className = "video-meta-size";
+          vsize.textContent = formatBytes(sizeBytes);
+          info.append(vname, vsize);
+          const dlLink = document.createElement("a");
+          dlLink.className = "video-dl-btn";
+          dlLink.title = "下载视频";
+          dlLink.setAttribute("aria-label", "下载视频");
+          dlLink.appendChild(createIconSpan("download"));
+          bindDownloadClick(dlLink);
+          metaRow.append(info, dlLink);
+
+          vWrap.append(poster, metaRow);
+          bubble.appendChild(vWrap);
+        } else if (hasAsset && getTextPreviewKind(part) && typeof onPreviewDoc === "function") {
+          const previewKind = getTextPreviewKind(part);
+          const wrap = document.createElement("div");
+          wrap.className = "part-file-wrap";
+
+          const mainBtn = document.createElement("button");
+          mainBtn.type = "button";
+          mainBtn.className = "part-file-main";
+          const badge = document.createElement("span");
+          badge.className = "part-file-badge";
+          badge.textContent = buildFileExtBadge(part.name, part.mime_type);
+          const info = document.createElement("span");
+          info.className = "part-file-info";
+          const fname = document.createElement("span");
+          fname.className = "part-file-name";
+          fname.textContent = part.name || "未命名文档";
+          const fsize = document.createElement("span");
+          fsize.className = "part-file-size";
+          fsize.textContent = `${formatBytes(part.size_bytes)} · 点击预览`;
+          info.append(fname, fsize);
+          mainBtn.append(badge, info);
+          mainBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            onPreviewDoc(part, previewKind);
+          });
+
+          const dlBtn = document.createElement("a");
+          dlBtn.className = "part-file-dl-btn";
+          dlBtn.title = "下载文件";
+          dlBtn.setAttribute("aria-label", "下载文件");
+          dlBtn.appendChild(createIconSpan("download"));
+          bindDownloadClick(dlBtn);
+
+          wrap.append(mainBtn, dlBtn);
+          bubble.appendChild(wrap);
+        } else {
+          const card = document.createElement(hasAsset ? "a" : "div");
+          card.className = "part-file";
+
+          const badge = document.createElement("span");
+          badge.className = "part-file-badge";
+          badge.textContent = buildFileExtBadge(part.name, part.mime_type);
+
+          const info = document.createElement("span");
+          info.className = "part-file-info";
+          const fname = document.createElement("span");
+          fname.className = "part-file-name";
+          fname.textContent = part.name || "未命名文件";
+          const fsize = document.createElement("span");
+          fsize.className = "part-file-size";
+          fsize.textContent = hasAsset ? formatBytes(part.size_bytes) : `${formatBytes(part.size_bytes)} · 未上传`;
+          info.append(fname, fsize);
+
+          card.append(badge, info);
+          if (hasAsset) {
+            card.appendChild(createIconSpan("download"));
+            bindDownloadClick(card, {
+              labelEl: fsize,
+              baseLabel: formatBytes(part.size_bytes),
+              compact: false,
+            });
+          }
+          bubble.appendChild(card);
         }
-
-        const badge = document.createElement("span");
-        badge.className = "part-file-badge";
-        badge.textContent = buildFileExtBadge(part.name, part.mime_type);
-
-        const info = document.createElement("span");
-        info.className = "part-file-info";
-        const fname = document.createElement("span");
-        fname.className = "part-file-name";
-        fname.textContent = part.name || "未命名文件";
-        const fsize = document.createElement("span");
-        fsize.className = "part-file-size";
-        fsize.textContent = hasAsset ? formatBytes(part.size_bytes) : `${formatBytes(part.size_bytes)} · 未上传`;
-        info.append(fname, fsize);
-
-        card.append(badge, info);
-        if (hasAsset) card.appendChild(createIconSpan("download"));
-        bubble.appendChild(card);
       } else if (part.type === "voice") {
         flushInlineFlow();
         const voiceWrap = document.createElement("div");
@@ -859,6 +1262,35 @@ export function buildMessageRow(msg, ctx) {
         pill.className = `msg-notice is-${part.level || "info"}`;
         pill.textContent = part.text || "";
         bubble.appendChild(pill);
+      } else if (part.type === "actions") {
+        flushInlineFlow();
+        const items = Array.isArray(part.items) ? part.items.slice(0, 4) : [];
+        if (items.length) {
+          const actRow = document.createElement("div");
+          actRow.className = "msg-actions-row";
+          for (const btnDef of items) {
+            if (!btnDef || !btnDef.id || !btnDef.label) continue;
+            const abtn = document.createElement("button");
+            abtn.type = "button";
+            const styleCls = btnDef.style === "primary" ? " is-primary" : btnDef.style === "danger" ? " is-danger" : "";
+            abtn.className = `msg-action-btn${styleCls}`;
+            abtn.textContent = String(btnDef.label);
+            abtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              if (abtn.disabled || typeof onActionClick !== "function") return;
+              abtn.disabled = true;
+              try {
+                await onActionClick(msg, btnDef);
+              } finally {
+                setTimeout(() => {
+                  abtn.disabled = false;
+                }, 400);
+              }
+            });
+            actRow.appendChild(abtn);
+          }
+          bubble.appendChild(actRow);
+        }
       }
     }
     flushInlineFlow();
@@ -872,6 +1304,11 @@ export function buildMessageRow(msg, ctx) {
     } else {
       col.appendChild(bubble);
     }
+  }
+
+  const reactionsEl = buildReactionsEl(msg, myPrincipalId, onToggleReaction);
+  if (reactionsEl) {
+    col.appendChild(reactionsEl);
   }
 
   // Meta row: time + quick quote/copy buttons (or sending/failed actions for optimistic rows)
@@ -962,11 +1399,7 @@ export function buildMessageRow(msg, ctx) {
         pressTimer = setTimeout(() => {
           pressTimer = 0;
           suppressClick = true;
-          try {
-            navigator.vibrate?.(15);
-          } catch {
-            // Ignore
-          }
+          triggerHaptic(18);
           onContextMenu(msg, ev);
         }, 480);
       });

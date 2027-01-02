@@ -161,6 +161,23 @@ def sanitize_log_text(text: str) -> str:
     return cleaned
 
 
+_SECRET_BEARER_RE = re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+|bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+_SECRET_PREFIX_RE = re.compile(r"\b(aca_|acd_|sk-)[A-Za-z0-9_-]{8,}\b")
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b([a-z0-9_]*(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)[a-z0-9_]*)"
+    r"(\s*[:=]\s*)(['\"]?)([^\s'\",;]{4,})(\3)"
+)
+
+
+def redact_log_secrets(text: str) -> str:
+    """Strip ANSI/control chars AND mask likely secrets/tokens before exposing job logs to mobile UI."""
+    cleaned = sanitize_log_text(text)
+    cleaned = _SECRET_BEARER_RE.sub(r"\1***", cleaned)
+    cleaned = _SECRET_PREFIX_RE.sub(r"\1***", cleaned)
+    cleaned = _SECRET_KV_RE.sub(r"\1\2\3***\5", cleaned)
+    return cleaned
+
+
 def resolve_console_python(executable: str | None = None) -> str:
     candidate = Path(executable or sys.executable)
     if candidate.name.lower() == "pythonw.exe":
@@ -847,6 +864,29 @@ class JobManager:
         payload["state"] = meta.get("state")
         return payload
 
+    async def get_public_job_tail(self, job_id: str, *, lines: int = 20) -> dict[str, Any] | None:
+        """Strictly redacted read-only tail for owner mobile UI (never exposes paths/argv/env/PIDs)."""
+        meta = self._load_meta(job_id)
+        if meta is None:
+            return None
+        meta = await self._reconcile_meta(meta)
+        clamped_lines = max(1, min(40, int(lines)))
+        raw = read_log_tail(
+            self._log_path(job_id),
+            tail_lines=clamped_lines,
+            max_bytes=16 * 1024,
+            offset=None,
+        )
+        redacted_text = redact_log_secrets(str(raw.get("text") or ""))
+        return {
+            "job_id": job_id,
+            "state": str(meta.get("state") or "starting"),
+            "lines": clamped_lines,
+            "text": redacted_text,
+            "truncated": bool(raw.get("truncated", False)),
+            "size_bytes": int(raw.get("size_bytes", 0)),
+        }
+
     def serialize_public_job(self, meta: dict[str, Any]) -> dict[str, Any]:
         """Redacted job view safe for owner mobile UI over Tailscale (no argv/cwd/env/paths/PIDs)."""
         state = str(meta.get("state") or "starting")
@@ -1004,6 +1044,34 @@ class JobManager:
             total_bytes -= sz
             removed += 1
         return removed
+
+    def count_recent_jobs(self, *, days: int = 7) -> dict[str, int]:
+        """Read-only aggregate count of jobs started within the last N days (no paths/argv/logs)."""
+        window_ms = max(1, min(90, int(days))) * 86_400_000
+        cutoff_ms = now_ms() - window_ms
+        counts = {"total": 0, "succeeded": 0, "failed": 0, "cancelled": 0, "active": 0}
+        if not self.jobs_dir.is_dir():
+            return counts
+        for meta_file in self.jobs_dir.glob("job_*.json"):
+            if not is_valid_job_id(meta_file.stem):
+                continue
+            meta = _read_json_safe(meta_file)
+            if meta is None:
+                continue
+            started_at = int(meta.get("started_at") or meta.get("created_at") or 0)
+            if started_at < cutoff_ms:
+                continue
+            counts["total"] += 1
+            st = str(meta.get("state") or "")
+            if st == "succeeded":
+                counts["succeeded"] += 1
+            elif st in {"failed", "timed_out"}:
+                counts["failed"] += 1
+            elif st == "cancelled":
+                counts["cancelled"] += 1
+            elif st in ACTIVE_STATES:
+                counts["active"] += 1
+        return counts
 
     async def _run_loop(self) -> None:
         while not self._stopped:

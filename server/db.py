@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS reminders (
     text TEXT NOT NULL,
     trigger_at_ms INTEGER NOT NULL,
     notify_agent INTEGER NOT NULL DEFAULT 0 CHECK (notify_agent IN (0, 1)),
+    target_agent_ids_json TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'fired', 'cancelled')),
     fired_message_id TEXT REFERENCES messages(id),
     created_at INTEGER NOT NULL,
@@ -166,7 +167,111 @@ CREATE INDEX IF NOT EXISTS idx_reminders_status_trigger
 
 CREATE INDEX IF NOT EXISTS idx_reminders_room_status
     ON reminders(room_id, status, trigger_at_ms);
+
+CREATE TABLE IF NOT EXISTS message_reactions (
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    emoji TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (message_id, principal_id, emoji)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_reactions_room
+    ON message_reactions(room_id, message_id);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id TEXT PRIMARY KEY,
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    category TEXT NOT NULL CHECK (category IN ('text', 'image', 'video', 'file', 'voice', 'other')),
+    created_at INTEGER NOT NULL,
+    UNIQUE(principal_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookmarks_principal_cat
+    ON bookmarks(principal_id, category, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS moments (
+    id TEXT PRIMARY KEY,
+    author_id TEXT NOT NULL REFERENCES principals(id),
+    text TEXT NOT NULL DEFAULT '',
+    images_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_moments_created
+    ON moments(deleted_at, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS moment_likes (
+    moment_id TEXT NOT NULL REFERENCES moments(id) ON DELETE CASCADE,
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (moment_id, principal_id)
+);
+
+CREATE TABLE IF NOT EXISTS moment_comments (
+    id TEXT PRIMARY KEY,
+    moment_id TEXT NOT NULL REFERENCES moments(id) ON DELETE CASCADE,
+    author_id TEXT NOT NULL REFERENCES principals(id),
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_moment_comments_moment
+    ON moment_comments(moment_id, created_at ASC);
 """
+
+BOOKMARK_CATEGORIES: tuple[str, ...] = ("text", "image", "video", "file", 'voice', "other")
+
+
+def classify_message_bookmark_category(parts_json: str | list[dict[str, Any]]) -> str:
+    """Derive a primary filter category for a bookmarked message."""
+    if isinstance(parts_json, str):
+        try:
+            parts = json.loads(parts_json)
+        except (TypeError, ValueError):
+            return "other"
+    else:
+        parts = parts_json
+    if not isinstance(parts, list):
+        return "other"
+    has_text = False
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        ptype = part.get("type")
+        if ptype == "file":
+            mime = str(part.get("mime_type") or "").lower()
+            name = str(part.get("name") or "").lower()
+            if mime in {"video/mp4", "video/webm"} or name.endswith((".mp4", ".webm")):
+                return "video"
+            return "file"
+        if ptype == "image":
+            return "image"
+        if ptype == "voice":
+            return "voice"
+        if ptype == "text" and str(part.get("text") or "").strip():
+            has_text = True
+    return "text" if has_text else "other"
+
+REACTION_EMOJIS: tuple[str, ...] = (
+    "❤️", "😂", "👍", "🐾", "🐟", "🥰",
+    "🆗", "🫡", "👌", "✅", "🙏", "👀",
+    "🤣", "😭", "😮", "🤯", "🥺", "😡",
+    "🤔", "🫠", "😅", "🙄", "😴", "👎",
+    "👏", "🎉", "🔥", "✨", "💯", "😎",
+    "📌", "❓",
+)
+_REACTION_ORDER: dict[str, int] = {emoji: idx for idx, emoji in enumerate(REACTION_EMOJIS)}
 
 
 def extract_searchable_text(parts_json: str | list[dict[str, Any]], *, retracted: bool = False) -> str:
@@ -385,6 +490,13 @@ class Database:
         }
         if "bot_hop" not in msg_cols:
             self._conn.execute("ALTER TABLE messages ADD COLUMN bot_hop INTEGER NOT NULL DEFAULT 0")
+
+        rem_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(reminders)").fetchall()
+        }
+        if "target_agent_ids_json" not in rem_cols:
+            self._conn.execute("ALTER TABLE reminders ADD COLUMN target_agent_ids_json TEXT")
 
         self._conn.execute(
             """
@@ -654,12 +766,79 @@ class Database:
     def get_principal(self, principal_id: str) -> sqlite3.Row | None:
         return self.query_one("SELECT * FROM principals WHERE id = ?", (principal_id,))
 
-    def list_principals(self, *, include_system: bool = False) -> list[sqlite3.Row]:
+    def _parse_principal_meta(self, meta_raw: Any) -> dict[str, Any]:
+        if not meta_raw:
+            return {}
+        try:
+            parsed = json.loads(meta_raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _is_bot_meta(self, meta: dict[str, Any]) -> bool:
+        return str(meta.get("role") or "").strip().lower() == "bot"
+
+    def _is_deleted_meta(self, meta: dict[str, Any]) -> bool:
+        return bool(meta.get("deleted"))
+
+    def _principal_command_names(self, meta: dict[str, Any]) -> set[str]:
+        cmds = meta.get("commands")
+        if not isinstance(cmds, list):
+            return set()
+        out: set[str] = set()
+        for c in cmds:
+            if isinstance(c, dict) and isinstance(c.get("name"), str):
+                name = c["name"].strip().lower()
+                if name:
+                    out.add(name)
+        return out
+
+    def list_principals(self, *, include_system: bool = False, include_deleted: bool = False) -> list[sqlite3.Row]:
         if include_system:
-            return self.query_all("SELECT * FROM principals ORDER BY created_at ASC, id ASC")
-        return self.query_all(
-            "SELECT * FROM principals WHERE kind != 'system' ORDER BY CASE kind WHEN 'human' THEN 0 ELSE 1 END, created_at ASC, id ASC"
-        )
+            rows = self.query_all("SELECT * FROM principals ORDER BY created_at ASC, id ASC")
+        else:
+            rows = self.query_all(
+                "SELECT * FROM principals WHERE kind != 'system' ORDER BY CASE kind WHEN 'human' THEN 0 ELSE 1 END, created_at ASC, id ASC"
+            )
+        if include_deleted:
+            return rows
+        return [r for r in rows if not self._is_deleted_meta(self._parse_principal_meta(r["meta_json"]))]
+
+    def delete_or_archive_principal(self, principal_id: str) -> tuple[str, sqlite3.Row | None]:
+        """Delete a bot/agent cleanly if it has no history; otherwise archive as a disabled tombstone."""
+        if principal_id in {"owner", "system"}:
+            raise PermissionError("cannot_delete_reserved_principal")
+        with self.write_tx() as conn:
+            row = conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            if row is None:
+                return "not_found", None
+            has_msgs = conn.execute(
+                "SELECT 1 FROM messages WHERE sender_id = ? LIMIT 1", (principal_id,)
+            ).fetchone() is not None
+            has_moments = conn.execute(
+                "SELECT 1 FROM moments WHERE author_id = ? LIMIT 1", (principal_id,)
+            ).fetchone() is not None
+            has_comments = conn.execute(
+                "SELECT 1 FROM moment_comments WHERE author_id = ? LIMIT 1", (principal_id,)
+            ).fetchone() is not None
+            if not (has_msgs or has_moments or has_comments):
+                # Also drop empty DM rooms pointing to this principal cleanly
+                conn.execute("DELETE FROM rooms WHERE kind = 'dm' AND peer_id = ?", (principal_id,))
+                conn.execute("DELETE FROM principals WHERE id = ?", (principal_id,))
+                return "deleted", None
+            meta = self._parse_principal_meta(row["meta_json"])
+            meta["deleted"] = True
+            meta["commands"] = []
+            conn.execute(
+                "DELETE FROM room_members WHERE principal_id = ? AND room_id IN (SELECT id FROM rooms WHERE kind = 'group')",
+                (principal_id,),
+            )
+            conn.execute(
+                "UPDATE principals SET enabled = 0, token_hash = NULL, meta_json = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), principal_id),
+            )
+            updated = conn.execute("SELECT * FROM principals WHERE id = ?", (principal_id,)).fetchone()
+            return "archived", updated
 
     def create_agent_principal(
         self,
@@ -1113,6 +1292,11 @@ class Database:
         for mr in member_rows:
             members_by_room.setdefault(str(mr["room_id"]), []).append(str(mr["principal_id"]))
 
+        deleted_ids = {
+            str(r["id"])
+            for r in self.query_all("SELECT id, meta_json FROM principals WHERE meta_json IS NOT NULL")
+            if self._is_deleted_meta(self._parse_principal_meta(r["meta_json"]))
+        }
         result: list[dict[str, Any]] = []
         for row in rows:
             room_id = str(row["id"])
@@ -1124,6 +1308,8 @@ class Database:
             if principal_id not in mids:
                 continue
             other_id = next((m for m in mids if m != principal_id), str(row["peer_id"]))
+            if kind == "dm" and other_id in deleted_ids:
+                continue
             last_seq = int(row["last_seq"])
             last_read_seq = int(row["last_read_seq"])
             result.append(
@@ -1151,6 +1337,13 @@ class Database:
             (asset_id,),
         )
         if avatar_hit is not None:
+            return True
+        # Any authenticated principal may view images attached to active moments.
+        moment_hit = self.query_one(
+            "SELECT 1 FROM moments WHERE deleted_at IS NULL AND images_json LIKE ? LIMIT 1",
+            (f'%"{asset_id}"%',),
+        )
+        if moment_hit is not None:
             return True
         # Check lightweight message_assets join table against room_members.
         hit = self.query_one(
@@ -1611,7 +1804,7 @@ class Database:
 
             m_rows = conn.execute(
                 """
-                SELECT rm.principal_id, p.kind, p.enabled
+                SELECT rm.principal_id, p.kind, p.enabled, p.meta_json
                 FROM room_members rm
                 JOIN principals p ON p.id = rm.principal_id
                 WHERE rm.room_id = ?
@@ -1619,30 +1812,57 @@ class Database:
                 """,
                 (room_id,),
             ).fetchall()
+            agent_meta_by_id: dict[str, dict[str, Any]] = {}
             if m_rows:
                 member_ids = [str(r["principal_id"]) for r in m_rows]
-                enabled_agents = [
-                    str(r["principal_id"])
-                    for r in m_rows
-                    if str(r["kind"]) == "agent" and int(r["enabled"]) == 1
-                ]
+                enabled_agents = []
+                for r in m_rows:
+                    if str(r["kind"]) != "agent" or int(r["enabled"]) != 1:
+                        continue
+                    meta_obj = self._parse_principal_meta(r["meta_json"])
+                    if self._is_deleted_meta(meta_obj):
+                        continue
+                    aid = str(r["principal_id"])
+                    enabled_agents.append(aid)
+                    agent_meta_by_id[aid] = meta_obj
             elif room_kind == "dm":
                 member_ids = list(room_members(room_row))
                 enabled_agents = []
                 for mid in member_ids:
-                    prow = conn.execute("SELECT kind, enabled FROM principals WHERE id = ?", (mid,)).fetchone()
+                    prow = conn.execute("SELECT kind, enabled, meta_json FROM principals WHERE id = ?", (mid,)).fetchone()
                     if prow is not None and str(prow["kind"]) == "agent" and int(prow["enabled"]) == 1:
-                        enabled_agents.append(mid)
+                        meta_obj = self._parse_principal_meta(prow["meta_json"])
+                        if not self._is_deleted_meta(meta_obj):
+                            enabled_agents.append(mid)
+                            agent_meta_by_id[mid] = meta_obj
             else:
                 member_ids = []
                 enabled_agents = []
+
+            sender_prow = conn.execute("SELECT meta_json FROM principals WHERE id = ?", (sender_id,)).fetchone()
+            sender_is_bot = (
+                sender_kind == "agent"
+                and sender_prow is not None
+                and self._is_bot_meta(self._parse_principal_meta(sender_prow["meta_json"]))
+            )
+            ai_agents = [aid for aid in enabled_agents if not self._is_bot_meta(agent_meta_by_id.get(aid, {}))]
+            cmd_key = (command_name or "").strip().lower()
+            cmd_handlers = (
+                [
+                    aid
+                    for aid in enabled_agents
+                    if aid != sender_id and cmd_key in self._principal_command_names(agent_meta_by_id.get(aid, {}))
+                ]
+                if cmd_key
+                else []
+            )
 
             enabled_agent_set = set(enabled_agents)
             has_all_mention = any(str(t) == "all" for t in mentioned_targets)
             explicit_agents: list[str] = []
             seen_exp: set[str] = set()
             if has_all_mention:
-                for aid in enabled_agents:
+                for aid in ai_agents:
                     if aid != sender_id and aid not in seen_exp:
                         seen_exp.add(aid)
                         explicit_agents.append(aid)
@@ -1668,17 +1888,41 @@ class Database:
                     new_hop = 0
                     new_hop_root = msg_id
                     msg_bot_hop = 0
-                    if command_name in {"new", "stop"}:
+                    if cmd_key in {"new", "stop"}:
                         dispatch_targets = explicit_agents if explicit_agents else [
-                            aid for aid in enabled_agents if aid != sender_id
+                            aid for aid in ai_agents if aid != sender_id
                         ]
+                    elif cmd_handlers:
+                        explicit_handlers = [aid for aid in explicit_agents if aid in cmd_handlers]
+                        dispatch_targets = explicit_handlers if explicit_handlers else cmd_handlers
                     elif trigger_mode == "free_chat":
-                        dispatch_targets = [aid for aid in enabled_agents if aid != sender_id]
+                        # Script bots stay silent on ordinary free-chat chatter unless @mentioned or command-matched.
+                        free_targets = [aid for aid in ai_agents if aid != sender_id]
+                        for aid in explicit_agents:
+                            if aid not in free_targets:
+                                free_targets.append(aid)
+                        dispatch_targets = free_targets
                     else:
                         dispatch_targets = explicit_agents
                 elif sender_kind == "agent":
-                    if trigger_mode == "free_chat":
-                        candidate_targets = [aid for aid in enabled_agents if aid != sender_id]
+                    bot_cmd_targets: list[str] = []
+                    if sender_is_bot:
+                        # Script bots do NOT wake AI teammates in free_chat unless explicitly @mentioned.
+                        candidate_targets = explicit_agents
+                    elif cmd_handlers:
+                        explicit_handlers = [aid for aid in explicit_agents if aid in cmd_handlers]
+                        selected_handlers = explicit_handlers if explicit_handlers else cmd_handlers
+                        bot_cmd_targets = [
+                            aid for aid in selected_handlers if self._is_bot_meta(agent_meta_by_id.get(aid, {}))
+                        ]
+                        candidate_targets = [
+                            aid for aid in selected_handlers if not self._is_bot_meta(agent_meta_by_id.get(aid, {}))
+                        ]
+                    elif trigger_mode == "free_chat":
+                        candidate_targets = [aid for aid in ai_agents if aid != sender_id]
+                        for aid in explicit_agents:
+                            if aid not in candidate_targets:
+                                candidate_targets.append(aid)
                     else:
                         candidate_targets = explicit_agents
 
@@ -1695,8 +1939,14 @@ class Database:
                             else:
                                 dispatch_targets = candidate_targets
                     else:
-                        msg_bot_hop = 0
+                        msg_bot_hop = prev_hop if bot_cmd_targets else 0
                         dispatch_targets = []
+
+                    # Explicit script-bot /commands must still be dispatched even when AI-to-AI hop brake triggers.
+                    if bot_cmd_targets:
+                        for bid in bot_cmd_targets:
+                            if bid not in dispatch_targets:
+                                dispatch_targets.append(bid)
             else:
                 # 1v1 DM: human triggers the peer enabled agent; agent/system do not loop.
                 if sender_kind == "human":
@@ -1976,17 +2226,23 @@ class Database:
         text: str,
         trigger_at_ms: int,
         notify_agent: bool = False,
+        target_agent_ids: list[str] | None = None,
     ) -> sqlite3.Row:
         reminder_id = new_id("rem")
         ts = now_ms()
+        targets_json: str | None = None
+        if notify_agent and target_agent_ids:
+            deduped = list(dict.fromkeys(str(x).strip() for x in target_agent_ids if str(x).strip()))
+            if deduped:
+                targets_json = json.dumps(deduped, ensure_ascii=False)
         with self.write_tx() as conn:
             conn.execute(
                 """
                 INSERT INTO reminders (
                     id, room_id, creator_id, text, trigger_at_ms,
-                    notify_agent, status, fired_message_id, created_at, fired_at
+                    notify_agent, target_agent_ids_json, status, fired_message_id, created_at, fired_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
                 """,
                 (
                     reminder_id,
@@ -1995,6 +2251,7 @@ class Database:
                     text,
                     int(trigger_at_ms),
                     1 if notify_agent else 0,
+                    targets_json,
                     ts,
                 ),
             )
@@ -2092,6 +2349,580 @@ class Database:
             (sender_id, int(since_ms)),
         )
         return int(row["cnt"]) if row is not None else 0
+
+    def _aggregate_reaction_rows(self, rows: Sequence[sqlite3.Row]) -> dict[str, list[dict[str, Any]]]:
+        grouped: dict[str, dict[str, list[str]]] = {}
+        for r in rows:
+            mid = str(r["message_id"])
+            emoji = str(r["emoji"])
+            pid = str(r["principal_id"])
+            grouped.setdefault(mid, {}).setdefault(emoji, []).append(pid)
+        out: dict[str, list[dict[str, Any]]] = {}
+        for mid, emoji_map in grouped.items():
+            items = [
+                {
+                    "emoji": emoji,
+                    "count": len(pids),
+                    "principal_ids": pids,
+                }
+                for emoji, pids in sorted(
+                    emoji_map.items(),
+                    key=lambda kv: (_REACTION_ORDER.get(kv[0], 999), kv[0]),
+                )
+            ]
+            out[mid] = items
+        return out
+
+    def get_reactions_for_messages(
+        self,
+        room_id: str,
+        message_ids: Sequence[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Batch-fetch aggregated reactions for a page of messages in a room."""
+        unique_ids = list(dict.fromkeys(str(mid) for mid in message_ids if mid))
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" for _ in unique_ids)
+        rows = self.query_all(
+            f"""
+            SELECT message_id, principal_id, emoji, created_at
+            FROM message_reactions
+            WHERE room_id = ? AND message_id IN ({placeholders})
+            ORDER BY created_at ASC, principal_id ASC
+            """,
+            (room_id, *unique_ids),
+        )
+        return self._aggregate_reaction_rows(rows)
+
+    def set_message_reaction(
+        self,
+        room_id: str,
+        message_id: str,
+        principal_id: str,
+        emoji: str,
+        *,
+        action: str = "toggle",
+    ) -> tuple[list[dict[str, Any]] | None, bool, bool]:
+        """Atomically toggle/add/remove a reaction without touching rooms.last_seq or hop_count.
+
+        Returns `(reactions, changed, active)`.
+        Returns `(None, False, False)` if the message does not exist in `room_id`.
+        Raises `ValueError('message_retracted')` when attempting to react to a retracted message.
+        """
+        if emoji not in _REACTION_ORDER:
+            raise ValueError("invalid_reaction_emoji")
+        if action not in {"toggle", "add", "remove"}:
+            raise ValueError("invalid_reaction_action")
+        ts = now_ms()
+        with self.write_tx() as conn:
+            msg_row = conn.execute(
+                "SELECT id, retracted FROM messages WHERE id = ? AND room_id = ?",
+                (message_id, room_id),
+            ).fetchone()
+            if msg_row is None:
+                return None, False, False
+            if bool(msg_row["retracted"]):
+                raise ValueError("message_retracted")
+
+            existing = conn.execute(
+                """
+                SELECT 1 FROM message_reactions
+                WHERE message_id = ? AND principal_id = ? AND emoji = ?
+                """,
+                (message_id, principal_id, emoji),
+            ).fetchone()
+            currently_active = existing is not None
+
+            changed = False
+            next_active = currently_active
+            if action == "toggle":
+                if currently_active:
+                    conn.execute(
+                        "DELETE FROM message_reactions WHERE message_id = ? AND principal_id = ? AND emoji = ?",
+                        (message_id, principal_id, emoji),
+                    )
+                    changed = True
+                    next_active = False
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO message_reactions (message_id, room_id, principal_id, emoji, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (message_id, room_id, principal_id, emoji, ts),
+                    )
+                    changed = True
+                    next_active = True
+            elif action == "add" and not currently_active:
+                conn.execute(
+                    """
+                    INSERT INTO message_reactions (message_id, room_id, principal_id, emoji, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (message_id, room_id, principal_id, emoji, ts),
+                )
+                changed = True
+                next_active = True
+            elif action == "remove" and currently_active:
+                conn.execute(
+                    "DELETE FROM message_reactions WHERE message_id = ? AND principal_id = ? AND emoji = ?",
+                    (message_id, principal_id, emoji),
+                )
+                changed = True
+                next_active = False
+
+            rows = conn.execute(
+                """
+                SELECT message_id, principal_id, emoji, created_at
+                FROM message_reactions
+                WHERE room_id = ? AND message_id = ?
+                ORDER BY created_at ASC, principal_id ASC
+                """,
+                (room_id, message_id),
+            ).fetchall()
+            aggregated = self._aggregate_reaction_rows(rows).get(message_id, [])
+            return aggregated, changed, next_active
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        row = self.query_one("SELECT value_json FROM settings WHERE key = ?", (key,))
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            return default
+
+    def set_settings(self, updates: dict[str, Any]) -> None:
+        if not updates:
+            return
+        ts = now_ms()
+        with self.write_tx() as conn:
+            for key, value in updates.items():
+                conn.execute(
+                    """
+                    INSERT INTO settings (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(key), json.dumps(value, ensure_ascii=False), ts),
+                )
+
+    def add_bookmark(self, principal_id: str, room_id: str, message_id: str) -> tuple[sqlite3.Row, bool]:
+        """Idempotently bookmark a non-retracted message in a room. Returns `(row, created)`."""
+        ts = now_ms()
+        with self.write_tx() as conn:
+            msg_row = conn.execute(
+                "SELECT id, room_id, parts_json, retracted FROM messages WHERE id = ? AND room_id = ?",
+                (message_id, room_id),
+            ).fetchone()
+            if msg_row is None:
+                raise LookupError("message_not_found")
+            if bool(msg_row["retracted"]):
+                raise ValueError("message_retracted")
+            existing = conn.execute(
+                "SELECT * FROM bookmarks WHERE principal_id = ? AND message_id = ?",
+                (principal_id, message_id),
+            ).fetchone()
+            if existing is not None:
+                return existing, False
+            bookmark_id = new_id("bmk")
+            category = classify_message_bookmark_category(str(msg_row["parts_json"]))
+            conn.execute(
+                """
+                INSERT INTO bookmarks (id, principal_id, room_id, message_id, category, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (bookmark_id, principal_id, room_id, message_id, category, ts),
+            )
+            row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (bookmark_id,)).fetchone()
+            assert row is not None
+            return row, True
+
+    def remove_bookmark(self, principal_id: str, id_or_message_id: str) -> bool:
+        """Delete a bookmark by either bookmark ID or message ID owned by principal_id."""
+        with self.write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM bookmarks WHERE principal_id = ? AND (id = ? OR message_id = ?)",
+                (principal_id, id_or_message_id, id_or_message_id),
+            )
+            return cur.rowcount > 0
+
+    def list_bookmarks(
+        self,
+        principal_id: str,
+        *,
+        category: str | None = None,
+        limit: int = 100,
+    ) -> list[sqlite3.Row]:
+        clamped = max(1, min(300, int(limit)))
+        params: list[Any] = [principal_id]
+        cat_sql = ""
+        if category and category != "all":
+            cat_sql = " AND b.category = ?"
+            params.append(category)
+        params.append(clamped)
+        return self.query_all(
+            f"""
+            SELECT
+                b.id AS bookmark_id,
+                b.room_id AS room_id,
+                b.message_id AS message_id,
+                b.category AS category,
+                b.created_at AS bookmarked_at,
+                m.seq AS seq,
+                m.sender_id AS sender_id,
+                m.sender_kind AS sender_kind,
+                m.parts_json AS parts_json,
+                m.retracted AS retracted,
+                m.created_at AS message_created_at,
+                r.kind AS room_kind,
+                r.name AS room_name,
+                r.peer_id AS room_peer_id,
+                p.display_name AS sender_display_name
+            FROM bookmarks b
+            JOIN messages m ON m.id = b.message_id
+            JOIN rooms r ON r.id = b.room_id
+            LEFT JOIN principals p ON p.id = m.sender_id
+            WHERE b.principal_id = ?{cat_sql}
+            ORDER BY b.created_at DESC, b.id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+
+    def backup_to_file(self, target_path: Path) -> Path:
+        """Perform an online SQLite backup (WAL-safe, non-blocking) to `target_path`."""
+        import os
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_name(f"{target_path.name}.{secrets.token_hex(4)}.tmp")
+        with self._lock:
+            dest = sqlite3.connect(str(tmp_path))
+            try:
+                self._conn.backup(dest)
+                dest.commit()
+            finally:
+                dest.close()
+        os.replace(tmp_path, target_path)
+        return target_path
+
+    def list_all_room_messages_for_export(self, room_id: str, *, limit: int = 5000) -> list[sqlite3.Row]:
+        clamped = max(1, min(10_000, int(limit)))
+        return self.query_all(
+            """
+            SELECT m.*, p.display_name AS sender_display_name
+            FROM messages m
+            LEFT JOIN principals p ON p.id = m.sender_id
+            WHERE m.room_id = ? AND m.retracted = 0
+            ORDER BY m.seq ASC
+            LIMIT ?
+            """,
+            (room_id, clamped),
+        )
+
+    # ------------------------------------------------------------------
+    # Moments (Wave 3) & Weekly Stats
+    # ------------------------------------------------------------------
+
+    def create_moment(
+        self,
+        *,
+        author_id: str,
+        text: str = "",
+        image_asset_ids: Sequence[str] = (),
+    ) -> sqlite3.Row:
+        mid = new_id("mom")
+        ts = now_ms()
+        cleaned_images = list(dict.fromkeys(str(x).strip() for x in image_asset_ids if str(x).strip()))[:4]
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO moments (id, author_id, text, images_json, created_at, deleted_at)
+                VALUES (?, ?, ?, ?, ?, NULL)
+                """,
+                (mid, author_id, str(text or "").strip(), json.dumps(cleaned_images, ensure_ascii=False), ts),
+            )
+            row = conn.execute("SELECT * FROM moments WHERE id = ?", (mid,)).fetchone()
+            assert row is not None
+            return row
+
+    def get_moment(self, moment_id: str) -> sqlite3.Row | None:
+        return self.query_one(
+            "SELECT * FROM moments WHERE id = ? AND deleted_at IS NULL",
+            (moment_id,),
+        )
+
+    def list_moments(
+        self,
+        *,
+        limit: int = 30,
+        before_ts: int | None = None,
+    ) -> list[sqlite3.Row]:
+        clamped = max(1, min(100, int(limit)))
+        if before_ts is not None:
+            return self.query_all(
+                """
+                SELECT m.*, p.kind AS author_kind, p.display_name AS author_display_name,
+                       p.avatar_asset_id AS author_avatar_asset_id, p.avatar_emoji AS author_avatar_emoji
+                FROM moments m
+                JOIN principals p ON p.id = m.author_id
+                WHERE m.deleted_at IS NULL AND m.created_at < ?
+                ORDER BY m.created_at DESC
+                LIMIT ?
+                """,
+                (int(before_ts), clamped),
+            )
+        return self.query_all(
+            """
+            SELECT m.*, p.kind AS author_kind, p.display_name AS author_display_name,
+                   p.avatar_asset_id AS author_avatar_asset_id, p.avatar_emoji AS author_avatar_emoji
+            FROM moments m
+            JOIN principals p ON p.id = m.author_id
+            WHERE m.deleted_at IS NULL
+            ORDER BY m.created_at DESC
+            LIMIT ?
+            """,
+            (clamped,),
+        )
+
+    def delete_moment(self, moment_id: str, *, requester_id: str, is_owner: bool = False) -> bool:
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT id, author_id FROM moments WHERE id = ? AND deleted_at IS NULL",
+                (moment_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if not is_owner and str(row["author_id"]) != requester_id:
+                raise PermissionError("forbidden")
+            conn.execute("UPDATE moments SET deleted_at = ? WHERE id = ?", (now_ms(), moment_id))
+            return True
+
+    def get_likes_for_moments(self, moment_ids: Sequence[str]) -> dict[str, list[dict[str, str]]]:
+        ids = [str(x) for x in moment_ids if x]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.query_all(
+            f"""
+            SELECT ml.moment_id, ml.principal_id, p.display_name
+            FROM moment_likes ml
+            JOIN principals p ON p.id = ml.principal_id
+            WHERE ml.moment_id IN ({placeholders})
+            ORDER BY ml.created_at ASC
+            """,
+            tuple(ids),
+        )
+        out: dict[str, list[dict[str, str]]] = {mid: [] for mid in ids}
+        for r in rows:
+            out.setdefault(str(r["moment_id"]), []).append(
+                {
+                    "principal_id": str(r["principal_id"]),
+                    "display_name": str(r["display_name"] or r["principal_id"]),
+                }
+            )
+        return out
+
+    def toggle_moment_like(self, moment_id: str, principal_id: str) -> tuple[bool, list[dict[str, str]]]:
+        """Toggle like on a moment. Returns (liked, updated_likes_list)."""
+        with self.write_tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM moments WHERE id = ? AND deleted_at IS NULL",
+                (moment_id,),
+            ).fetchone()
+            if exists is None:
+                raise LookupError("moment_not_found")
+            hit = conn.execute(
+                "SELECT 1 FROM moment_likes WHERE moment_id = ? AND principal_id = ?",
+                (moment_id, principal_id),
+            ).fetchone()
+            if hit is not None:
+                conn.execute(
+                    "DELETE FROM moment_likes WHERE moment_id = ? AND principal_id = ?",
+                    (moment_id, principal_id),
+                )
+                liked = False
+            else:
+                conn.execute(
+                    "INSERT INTO moment_likes (moment_id, principal_id, created_at) VALUES (?, ?, ?)",
+                    (moment_id, principal_id, now_ms()),
+                )
+                liked = True
+        likes_map = self.get_likes_for_moments([moment_id])
+        return liked, likes_map.get(moment_id, [])
+
+    def get_comments_for_moments(self, moment_ids: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+        ids = [str(x) for x in moment_ids if x]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        rows = self.query_all(
+            f"""
+            SELECT c.id, c.moment_id, c.author_id, c.text, c.created_at,
+                   p.kind AS author_kind, p.display_name AS author_display_name
+            FROM moment_comments c
+            JOIN principals p ON p.id = c.author_id
+            WHERE c.moment_id IN ({placeholders})
+            ORDER BY c.created_at ASC
+            """,
+            tuple(ids),
+        )
+        out: dict[str, list[dict[str, Any]]] = {mid: [] for mid in ids}
+        for r in rows:
+            out.setdefault(str(r["moment_id"]), []).append(
+                {
+                    "id": str(r["id"]),
+                    "moment_id": str(r["moment_id"]),
+                    "author_id": str(r["author_id"]),
+                    "author_kind": str(r["author_kind"]),
+                    "author_display_name": str(r["author_display_name"] or r["author_id"]),
+                    "text": str(r["text"]),
+                    "created_at": int(r["created_at"]),
+                }
+            )
+        return out
+
+    def add_moment_comment(self, moment_id: str, author_id: str, text: str) -> dict[str, Any]:
+        cid = new_id("mc")
+        ts = now_ms()
+        clean_text = str(text or "").strip()
+        with self.write_tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM moments WHERE id = ? AND deleted_at IS NULL",
+                (moment_id,),
+            ).fetchone()
+            if exists is None:
+                raise LookupError("moment_not_found")
+            conn.execute(
+                """
+                INSERT INTO moment_comments (id, moment_id, author_id, text, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (cid, moment_id, author_id, clean_text, ts),
+            )
+            prow = conn.execute("SELECT kind, display_name FROM principals WHERE id = ?", (author_id,)).fetchone()
+        return {
+            "id": cid,
+            "moment_id": moment_id,
+            "author_id": author_id,
+            "author_kind": str(prow["kind"]) if prow else "human",
+            "author_display_name": str(prow["display_name"] or author_id) if prow else author_id,
+            "text": clean_text,
+            "created_at": ts,
+        }
+
+    def get_weekly_stats(self, *, days: int = 7) -> dict[str, Any]:
+        """Read-only chat recap for the last N days."""
+        safe_days = max(1, min(90, int(days)))
+        cutoff_ms = now_ms() - safe_days * 86_400_000
+        total_row = self.query_one(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM messages
+            WHERE created_at >= ? AND retracted = 0 AND sender_kind != 'system'
+            """,
+            (cutoff_ms,),
+        )
+        total_messages = int(total_row["cnt"]) if total_row is not None else 0
+
+        sender_rows = self.query_all(
+            """
+            SELECT m.sender_id, m.sender_kind, p.display_name, COUNT(*) AS cnt
+            FROM messages m
+            LEFT JOIN principals p ON p.id = m.sender_id
+            WHERE m.created_at >= ? AND m.retracted = 0 AND m.sender_kind != 'system'
+            GROUP BY m.sender_id, m.sender_kind, p.display_name
+            ORDER BY cnt DESC
+            """,
+            (cutoff_ms,),
+        )
+        by_sender = [
+            {
+                "principal_id": str(r["sender_id"]),
+                "kind": str(r["sender_kind"]),
+                "display_name": str(r["display_name"] or r["sender_id"]),
+                "count": int(r["cnt"]),
+            }
+            for r in sender_rows
+        ]
+
+        room_rows = self.query_all(
+            """
+            SELECT m.room_id, r.kind, r.name, r.peer_id, p.display_name AS peer_name, COUNT(*) AS cnt
+            FROM messages m
+            JOIN rooms r ON r.id = m.room_id
+            LEFT JOIN principals p ON p.id = r.peer_id
+            WHERE m.created_at >= ? AND m.retracted = 0 AND m.sender_kind != 'system'
+            GROUP BY m.room_id, r.kind, r.name, r.peer_id, p.display_name
+            ORDER BY cnt DESC
+            LIMIT 1
+            """,
+            (cutoff_ms,),
+        )
+        top_room: dict[str, Any] | None = None
+        if room_rows:
+            rr = room_rows[0]
+            label = str(rr["name"] or "群聊") if str(rr["kind"]) == "group" else str(rr["peer_name"] or rr["peer_id"] or "私聊")
+            top_room = {
+                "room_id": str(rr["room_id"]),
+                "kind": str(rr["kind"]),
+                "label": label,
+                "count": int(rr["cnt"]),
+            }
+
+        sticker_rows = self.query_all(
+            """
+            SELECT parts_json
+            FROM messages
+            WHERE created_at >= ? AND retracted = 0 AND parts_json LIKE '%"sticker"%'
+            """,
+            (cutoff_ms,),
+        )
+        sticker_counts: dict[tuple[str, str], dict[str, Any]] = {}
+        for sr in sticker_rows:
+            try:
+                parts = json.loads(sr["parts_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(parts, list):
+                continue
+            for part in parts:
+                if not isinstance(part, dict) or part.get("type") != "sticker":
+                    continue
+                pack = str(part.get("pack") or "").strip()
+                file_name = str(part.get("file") or "").strip()
+                if not pack or not file_name:
+                    continue
+                key = (pack, file_name)
+                entry = sticker_counts.get(key)
+                if entry is None:
+                    entry = {
+                        "pack": pack,
+                        "file": file_name,
+                        "label": str(part.get("label") or file_name),
+                        "count": 0,
+                    }
+                    sticker_counts[key] = entry
+                entry["count"] += 1
+        top_stickers = sorted(sticker_counts.values(), key=lambda x: (-x["count"], x["label"]))[:3]
+
+        moments_row = self.query_one(
+            "SELECT COUNT(*) AS cnt FROM moments WHERE deleted_at IS NULL AND created_at >= ?",
+            (cutoff_ms,),
+        )
+        moments_count = int(moments_row["cnt"]) if moments_row is not None else 0
+
+        return {
+            "days": safe_days,
+            "since_ms": cutoff_ms,
+            "total_messages": total_messages,
+            "moments_count": moments_count,
+            "by_sender": by_sender,
+            "top_room": top_room,
+            "top_stickers": top_stickers,
+        }
 
     def close(self) -> None:
         with self._lock:

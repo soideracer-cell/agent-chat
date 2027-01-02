@@ -252,6 +252,22 @@ class TestBatchAAndMcp(AioHTTPTestCase):
                 "list_jobs",
                 "cancel_job",
                 "knock",
+                "react_message",
+                "poke",
+                "update_poke_suffix",
+                "bookmark_message",
+                "list_bookmarks",
+                "remove_bookmark",
+                "post_moment",
+                "list_moments",
+                "like_moment",
+                "comment_moment",
+                "list_bots",
+                "create_bot",
+                "update_bot",
+                "delete_bot",
+                "click_action",
+                "get_messages",
             ],
         )
 
@@ -296,6 +312,38 @@ class TestBatchAAndMcp(AioHTTPTestCase):
         self.assertEqual([p["type"] for p in msgs[2]["parts"]], ["text", "image"])
         self.assertEqual([p["type"] for p in msgs[3]["parts"]], ["file"])
         self.assertEqual([p["type"] for p in msgs[4]["parts"]], ["text"])
+
+        # Exercise get_messages + click_action on a message card with an inline action button.
+        card_res = await asyncio.to_thread(
+            server.call_tool,
+            "send_message",
+            {
+                "parts": [
+                    {"type": "text", "text": "测试卡片"},
+                    {"type": "actions", "items": [{"id": "btn_ok", "label": "确定"}]},
+                ]
+            },
+        )
+        self.assertFalse(card_res["isError"])
+        card_id = json.loads(card_res["content"][0]["text"])["message_id"]
+
+        gm_res = await asyncio.to_thread(server.call_tool, "get_messages", {"limit": 2})
+        self.assertFalse(gm_res["isError"])
+        gm_data = json.loads(gm_res["content"][0]["text"])
+        self.assertEqual(gm_data["count"], 2)
+        self.assertEqual(gm_data["messages"][-1]["id"], card_id)
+        self.assertEqual(gm_data["messages"][-1]["parts"][1]["items"][0]["id"], "btn_ok")
+
+        ca_res = await asyncio.to_thread(
+            server.call_tool,
+            "click_action",
+            {"message_id": card_id, "action_id": "btn_ok"},
+        )
+        self.assertFalse(ca_res["isError"])
+        ca_data = json.loads(ca_res["content"][0]["text"])
+        self.assertTrue(ca_data["ok"])
+        self.assertEqual(ca_data["action_id"], "btn_ok")
+        self.assertEqual(ca_data["target_id"], "agy_nest")
 
     async def test_bridge_smart_reply_wait_for_stt_and_mcp_dedup(self) -> None:
         owner_token = await self._pair_owner()
@@ -441,10 +489,16 @@ class TestBatchAAndMcp(AioHTTPTestCase):
                     and e["message"]["sender_kind"] == "agent"
                     and "纯表情包MCP收尾" in e["message"]["parts"][0]["text"],
                 )
-                # Next turn WITHOUT MCP sending: `NO_REPLY` MUST NOT be swallowed.
+                # Next turn WITHOUT MCP sending (e.g. after react_message / poke / moment):
+                # standalone `NO_REPLY` sentinel MUST also be swallowed silently.
                 await self.client.post(
                     f"/api/rooms/{room_id}/messages",
                     json={"parts": [{"type": "text", "text": "TRIGGER_NO_REPLY_WITHOUT_MCP"}]},
+                    headers=owner_headers,
+                )
+                await self.client.post(
+                    f"/api/rooms/{room_id}/messages",
+                    json={"parts": [{"type": "text", "text": "FOLLOWUP_AFTER_SILENT_NO_REPLY"}]},
                     headers=owner_headers,
                 )
                 r7 = await self._recv_until(
@@ -453,7 +507,7 @@ class TestBatchAAndMcp(AioHTTPTestCase):
                     and e["message"]["sender_kind"] == "agent"
                     and e["message"]["seq"] > r6["message"]["seq"],
                 )
-                self.assertEqual(r7["message"]["parts"], [{"type": "text", "text": "NO_REPLY"}])
+                self.assertEqual(r7["message"]["parts"], [{"type": "text", "text": "正常顺聊回复"}])
         finally:
             await bridge.shutdown()
             task.cancel()

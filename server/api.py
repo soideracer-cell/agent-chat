@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,7 @@ from .auth import (
     set_session_cookie,
 )
 from .config import AppConfig, is_in_quiet_hours
-from .db import Database, is_room_member, now_ms, room_members
+from .db import BOOKMARK_CATEGORIES, Database, REACTION_EMOJIS, is_room_member, now_ms, room_members
 from .reminders import ReminderScheduler, serialize_reminder
 from .status import (
     ALLOWED_AVATAR_MIMES,
@@ -37,11 +39,208 @@ from .themes import list_external_themes, serve_external_theme_css
 from .ws import WsHub
 
 _PRINCIPAL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-_COMMAND_RE = re.compile(r"^/(new|stop|model|status)(?:\s+(.*))?$", re.DOTALL)
-_MENTION_COMMAND_RE = re.compile(r"^@([a-z0-9][a-z0-9_-]{0,63})\s+/(new|stop|model|status)(?:\s+(.*))?$", re.DOTALL)
+_COMMAND_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+_BUILTIN_COMMANDS = frozenset({"new", "stop", "model", "status"})
+_COMMAND_RE = re.compile(r"^/([a-z0-9][a-z0-9_-]{0,23})(?:\s+(.*))?$", re.DOTALL)
+_MENTION_COMMAND_RE = re.compile(r"^@([a-z0-9][a-z0-9_-]{0,63})\s+/([a-z0-9][a-z0-9_-]{0,23})(?:\s+(.*))?$", re.DOTALL)
+_ACTION_ID_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,48}$")
+_ALLOWED_ACTION_STYLES = frozenset({"default", "primary", "danger"})
+_MAX_ACTIONS_PER_ROW = 4
+_MAX_BOT_COMMANDS = 20
 _MAX_TEXT_CHARS = 65_536
 _MAX_PARTS_PER_MSG = 32
 _ALLOWED_NOTICE_LEVELS = frozenset({"info", "warning", "error", "success"})
+_POKE_COOLDOWN_MS = 4_000
+_MAX_POKE_SUFFIX_LEN = 24
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_HHMM_VALID_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_MAX_BACKUPS_KEEP = 5
+
+
+def _get_effective_dnd_state(db: Database, config: AppConfig) -> dict[str, Any]:
+    """Compute effective DND / temporary mute state combining DB overrides and config defaults."""
+    enabled_raw = db.get_setting("dnd_enabled", None)
+    enabled = bool(enabled_raw) if isinstance(enabled_raw, bool) else bool(config.knock.enabled)
+    start_raw = db.get_setting("dnd_start", None)
+    start = (
+        start_raw.strip()
+        if isinstance(start_raw, str) and _HHMM_VALID_RE.fullmatch(start_raw.strip())
+        else config.knock.quiet_hours_start
+    )
+    end_raw = db.get_setting("dnd_end", None)
+    end = (
+        end_raw.strip()
+        if isinstance(end_raw, str) and _HHMM_VALID_RE.fullmatch(end_raw.strip())
+        else config.knock.quiet_hours_end
+    )
+    muted_raw = db.get_setting("dnd_muted_until_ms", None)
+    muted_until_ms = (
+        int(muted_raw)
+        if isinstance(muted_raw, (int, float)) and not isinstance(muted_raw, bool) and muted_raw > 0
+        else None
+    )
+    ts = now_ms()
+    is_muted_now = bool(muted_until_ms is not None and muted_until_ms > ts)
+    if muted_until_ms is not None and not is_muted_now:
+        muted_until_ms = None
+    quiet_now = bool(enabled and is_in_quiet_hours(start, end))
+    return {
+        "enabled": enabled,
+        "quiet_hours_start": start,
+        "quiet_hours_end": end,
+        "muted_until_ms": muted_until_ms,
+        "is_muted_now": is_muted_now,
+        "is_quiet_hours_now": quiet_now,
+        "active": bool(is_muted_now or quiet_now),
+    }
+
+
+def _compute_dir_usage(directory: Path) -> tuple[int, int]:
+    """Return `(total_bytes, file_count)` for regular files under `directory`."""
+    if not directory.exists():
+        return 0, 0
+    total = 0
+    count = 0
+    for entry in directory.rglob("*"):
+        if entry.is_file():
+            try:
+                total += entry.stat().st_size
+                count += 1
+            except OSError:
+                continue
+    return total, count
+
+
+def _list_backups_info(backups_dir: Path) -> list[dict[str, Any]]:
+    if not backups_dir.is_dir():
+        return []
+    files: list[dict[str, Any]] = []
+    for p in backups_dir.glob("chat_*.db"):
+        if not p.is_file():
+            continue
+        try:
+            st = p.stat()
+            files.append(
+                {
+                    "name": p.name,
+                    "size_bytes": int(st.st_size),
+                    "created_at": int(st.st_mtime * 1000),
+                }
+            )
+        except OSError:
+            continue
+    files.sort(key=lambda item: (item["created_at"], item["name"]), reverse=True)
+    return files
+
+
+def _validate_bot_commands(raw: Any, *, allow_builtin: bool = False) -> list[dict[str, str]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("invalid_commands")
+    if len(raw) > _MAX_BOT_COMMANDS:
+        raise ValueError("too_many_commands")
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("invalid_commands")
+        name = str(item.get("name") or "").strip().lower().lstrip("/")
+        if not _COMMAND_NAME_RE.fullmatch(name):
+            raise ValueError(f"invalid_command_name:{name}")
+        if not allow_builtin and name in _BUILTIN_COMMANDS:
+            raise ValueError(f"reserved_command:{name}")
+        if name in seen:
+            continue
+        seen.add(name)
+        desc = _CONTROL_CHARS_RE.sub("", str(item.get("description") or "").strip())[:80]
+        usage = _CONTROL_CHARS_RE.sub("", str(item.get("usage") or f"/{name}").strip())[:80]
+        out.append({"name": name, "description": desc, "usage": usage})
+    return out
+
+
+def _is_script_bot_principal(db: Database, principal_id: str) -> bool:
+    row = db.get_principal(principal_id)
+    if row is None or str(row["kind"]) != "agent":
+        return False
+    return db._is_bot_meta(db._parse_principal_meta(row["meta_json"]))
+
+
+def _require_owner_or_ai_agent_for_bot_mgmt(request: web.Request, db: Database, *, target_role: str = "bot") -> tuple[AuthContext, bool]:
+    """Authorize principal management.
+
+    Returns `(auth, is_owner)`.
+    - Owner can manage any agent/bot.
+    - Non-bot AI agents can manage ONLY `role == "bot"` principals.
+    - Script bots cannot manage any principals.
+    """
+    auth = get_auth(request)
+    if auth.is_owner:
+        return auth, True
+    if auth.principal_kind == "agent" and not _is_script_bot_principal(db, auth.principal_id):
+        if target_role == "bot":
+            return auth, False
+    raise web.HTTPForbidden(
+        text='{"error":"forbidden"}',
+        content_type="application/json",
+    )
+
+
+def _format_parts_as_markdown(parts: list[dict[str, Any]]) -> str:
+    chunks: list[str] = []
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        pt = p.get("type")
+        if pt == "text" and p.get("text"):
+            chunks.append(str(p["text"]))
+        elif pt == "mention":
+            chunks.append(f"@{p.get('label') or p.get('target_id') or ''}")
+        elif pt == "image":
+            chunks.append(f"![{p.get('name') or '图片'}]")
+        elif pt == "file":
+            chunks.append(f"[文件: {p.get('name') or 'file'}]")
+        elif pt == "voice":
+            tr = str(p.get("transcript") or "").strip()
+            chunks.append(f"[语音: {tr}]" if tr else "[语音]")
+        elif pt == "sticker":
+            chunks.append(f"[表情: {p.get('label') or p.get('id') or ''}]")
+        elif pt == "notice" and p.get("text"):
+            chunks.append(f"*{p['text']}*")
+    return " ".join(chunks).strip()
+
+
+def _extract_poke_suffix(principal_row: Any, config: AppConfig | None = None) -> str:
+    """Safely extract optional `meta.poke_suffix` (DB meta with config.agents[].meta fallback)."""
+    suffix_raw: Any = None
+    try:
+        meta_raw = principal_row["meta_json"]
+    except (KeyError, IndexError, TypeError):
+        meta_raw = None
+    if meta_raw:
+        try:
+            meta = json.loads(meta_raw)
+            if isinstance(meta, dict):
+                suffix_raw = meta.get("poke_suffix")
+        except (TypeError, ValueError):
+            pass
+    if not isinstance(suffix_raw, str) and config is not None:
+        try:
+            pid = str(principal_row["id"])
+        except (KeyError, IndexError, TypeError):
+            pid = ""
+        if pid:
+            entry = next(
+                (a for a in config.agents if isinstance(a, dict) and a.get("id") == pid),
+                None,
+            )
+            cfg_meta = entry.get("meta") if isinstance(entry, dict) and isinstance(entry.get("meta"), dict) else None
+            if cfg_meta:
+                suffix_raw = cfg_meta.get("poke_suffix")
+    if not isinstance(suffix_raw, str):
+        return ""
+    cleaned = _CONTROL_CHARS_RE.sub("", suffix_raw).strip()
+    return cleaned[:_MAX_POKE_SUFFIX_LEN]
 
 
 def extract_mention_targets(parts: list[dict[str, Any]]) -> list[str]:
@@ -329,6 +528,32 @@ def _validate_and_normalize_parts(
                 )
             normalized.append({"type": "mention", "target_id": target_id, "label": label})
 
+        elif ptype == "actions":
+            raw_items = item.get("items")
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("actions part requires non-empty 'items' array")
+            if len(raw_items) > _MAX_ACTIONS_PER_ROW:
+                raise ValueError(f"actions part supports at most {_MAX_ACTIONS_PER_ROW} buttons")
+            btn_items: list[dict[str, str]] = []
+            seen_ids: set[str] = set()
+            for b in raw_items:
+                if not isinstance(b, dict):
+                    raise ValueError("invalid action item")
+                bid = str(b.get("id") or "").strip()
+                label = _CONTROL_CHARS_RE.sub("", str(b.get("label") or "").strip())[:24]
+                style = str(b.get("style") or "default").strip().lower()
+                if not _ACTION_ID_RE.fullmatch(bid):
+                    raise ValueError(f"invalid action id: {bid}")
+                if bid in seen_ids:
+                    raise ValueError(f"duplicate action id: {bid}")
+                seen_ids.add(bid)
+                if not label:
+                    raise ValueError("action item requires non-empty label")
+                if style not in _ALLOWED_ACTION_STYLES:
+                    style = "default"
+                btn_items.append({"id": bid, "label": label, "style": style})
+            normalized.append({"type": "actions", "items": btn_items})
+
         elif ptype == "notice":
             text = item.get("text")
             if not isinstance(text, str) or not text:
@@ -374,6 +599,8 @@ def create_api_handlers(
     job_manager: Any = None,
 ) -> dict[str, Any]:
     """Return a mapping of REST route handler callables bound to app dependencies."""
+
+    poke_cooldowns: dict[tuple[str, str, str], int] = {}
 
     async def handle_pair(request: web.Request) -> web.Response:
         body = await _read_json_object(request)
@@ -442,7 +669,7 @@ def create_api_handlers(
         """Allow any authenticated principal to update ONLY its own safe profile fields."""
         auth = get_auth(request)
         body = await _read_json_object(request)
-        allowed_fields = {"display_name", "avatar_asset_id", "avatar_emoji"}
+        allowed_fields = {"display_name", "avatar_asset_id", "avatar_emoji", "poke_suffix"}
         if not set(body.keys()).issubset(allowed_fields):
             return web.json_response({"error": "forbidden_field"}, status=403)
         if not body:
@@ -492,6 +719,32 @@ def create_api_handlers(
                 if len(cleaned) > MAX_AVATAR_EMOJI_LEN:
                     return web.json_response({"error": "avatar_emoji_too_long"}, status=400)
                 updates["avatar_emoji"] = cleaned or None
+
+        if "poke_suffix" in body:
+            ps_raw = body["poke_suffix"]
+            if ps_raw is None:
+                cleaned_ps = ""
+            elif not isinstance(ps_raw, str):
+                return web.json_response({"error": "invalid_poke_suffix"}, status=400)
+            else:
+                cleaned_ps = _CONTROL_CHARS_RE.sub("", ps_raw).strip()
+                if len(cleaned_ps) > _MAX_POKE_SUFFIX_LEN:
+                    return web.json_response({"error": "poke_suffix_too_long"}, status=400)
+            current_row = db.get_principal(auth.principal_id)
+            if current_row is None:
+                return web.json_response({"error": "principal_not_found"}, status=404)
+            merged_meta: dict[str, Any] = {}
+            raw_meta_json = current_row["meta_json"]
+            if raw_meta_json:
+                try:
+                    parsed_meta = json.loads(raw_meta_json)
+                    if isinstance(parsed_meta, dict):
+                        merged_meta = dict(parsed_meta)
+                except (TypeError, ValueError):
+                    merged_meta = {}
+            # Store "" explicitly when cleared so it cleanly overrides config.agents[].meta.poke_suffix.
+            merged_meta["poke_suffix"] = cleaned_ps
+            updates["meta_json"] = json.dumps(merged_meta, ensure_ascii=False)
 
         updated = db.update_principal(auth.principal_id, updates)
         if updated is None:
@@ -568,9 +821,38 @@ def create_api_handlers(
             }
         )
 
-    async def handle_create_principal(request: web.Request) -> web.Response:
-        require_owner(request)
+    async def handle_patch_me_commands(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        if auth.principal_kind != "agent":
+            return web.json_response({"error": "agent_only"}, status=403)
         body = await _read_json_object(request)
+        try:
+            cmds = _validate_bot_commands(body.get("commands", []))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        existing = db.get_principal(auth.principal_id)
+        if existing is None:
+            return web.json_response({"error": "not_found"}, status=404)
+        meta = db._parse_principal_meta(existing["meta_json"])
+        meta["commands"] = cmds
+        updated = db.update_principal(auth.principal_id, {"meta_json": json.dumps(meta, ensure_ascii=False)})
+        assert updated is not None
+        await ws_hub.broadcast_principal_updated(updated)
+        return web.json_response(
+            {
+                "ok": True,
+                "commands": cmds,
+                "principal": serialize_principal(updated, online=ws_hub.is_online(auth.principal_id), config=config),
+            }
+        )
+
+    async def handle_create_principal(request: web.Request) -> web.Response:
+        body = await _read_json_object(request)
+        requested_role = str(body.get("role") or "agent").strip().lower()
+        if requested_role not in {"agent", "bot"}:
+            return web.json_response({"error": "invalid_role"}, status=400)
+        _require_owner_or_ai_agent_for_bot_mgmt(request, db, target_role=requested_role)
+
         principal_id = body.get("id")
         if not isinstance(principal_id, str) or not _PRINCIPAL_ID_RE.fullmatch(principal_id):
             return web.json_response({"error": "invalid_principal_id"}, status=400)
@@ -588,7 +870,17 @@ def create_api_handlers(
         avatar_emoji = body.get("avatar_emoji") if isinstance(body.get("avatar_emoji"), str) else None
         description = body.get("description") if isinstance(body.get("description"), str) else None
         meta_raw = body.get("meta")
-        meta_json = json.dumps(meta_raw, ensure_ascii=False) if isinstance(meta_raw, dict) else None
+        meta_obj = dict(meta_raw) if isinstance(meta_raw, dict) else {}
+        if requested_role == "bot":
+            meta_obj["role"] = "bot"
+        elif "role" in meta_obj and meta_obj["role"] == "bot":
+            meta_obj["role"] = "bot"
+        if "commands" in body:
+            try:
+                meta_obj["commands"] = _validate_bot_commands(body.get("commands"))
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+        meta_json = json.dumps(meta_obj, ensure_ascii=False) if meta_obj else None
 
         if db.get_principal(principal_id) is not None:
             return web.json_response({"error": "principal_exists"}, status=409)
@@ -603,9 +895,11 @@ def create_api_handlers(
             description=description,
             meta_json=meta_json,
         )
+        await ws_hub.broadcast_principal_updated(p_row)
+        await ws_hub.broadcast_room_event("room.created", r_row)
         return web.json_response(
             {
-                "principal": serialize_principal(p_row, online=False),
+                "principal": serialize_principal(p_row, online=False, config=config),
                 "room": {
                     "id": r_row["id"],
                     "kind": r_row["kind"],
@@ -621,11 +915,13 @@ def create_api_handlers(
         )
 
     async def handle_patch_principal(request: web.Request) -> web.Response:
-        require_owner(request)
         principal_id = request.match_info.get("id", "")
         existing = db.get_principal(principal_id)
         if existing is None:
             return web.json_response({"error": "not_found"}, status=404)
+        existing_meta = db._parse_principal_meta(existing["meta_json"])
+        existing_role = "bot" if db._is_bot_meta(existing_meta) else str(existing["kind"])
+        _auth, is_owner = _require_owner_or_ai_agent_for_bot_mgmt(request, db, target_role=existing_role)
 
         body = await _read_json_object(request)
         updates: dict[str, Any] = {}
@@ -656,11 +952,34 @@ def create_api_handlers(
             if principal_id == "owner" and not en:
                 return web.json_response({"error": "cannot_disable_owner"}, status=400)
             updates["enabled"] = 1 if en else 0
+
+        next_meta: dict[str, Any] | None = None
         if "meta" in body:
+            if not is_owner:
+                return web.json_response({"error": "forbidden"}, status=403)
             meta = body["meta"]
             if meta is not None and not isinstance(meta, dict):
                 return web.json_response({"error": "invalid_meta"}, status=400)
-            updates["meta_json"] = json.dumps(meta, ensure_ascii=False) if meta is not None else None
+            next_meta = dict(meta) if meta is not None else {}
+        if "role" in body:
+            new_role = str(body["role"] or "").strip().lower()
+            if new_role not in {"agent", "bot"}:
+                return web.json_response({"error": "invalid_role"}, status=400)
+            if not is_owner and new_role != "bot":
+                return web.json_response({"error": "forbidden"}, status=403)
+            if next_meta is None:
+                next_meta = dict(existing_meta)
+            next_meta["role"] = new_role
+        if "commands" in body:
+            try:
+                validated_cmds = _validate_bot_commands(body.get("commands"))
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            if next_meta is None:
+                next_meta = dict(existing_meta)
+            next_meta["commands"] = validated_cmds
+        if next_meta is not None:
+            updates["meta_json"] = json.dumps(next_meta, ensure_ascii=False)
 
         updated = db.update_principal(principal_id, updates)
         assert updated is not None
@@ -672,14 +991,50 @@ def create_api_handlers(
             {"principal": serialize_principal(updated, online=ws_hub.is_online(principal_id), config=config)}
         )
 
+    async def handle_delete_principal(request: web.Request) -> web.Response:
+        principal_id = request.match_info.get("id", "")
+        existing = db.get_principal(principal_id)
+        if existing is None:
+            return web.json_response({"error": "not_found"}, status=404)
+        if principal_id in {"owner", "system"}:
+            return web.json_response({"error": "reserved_principal_id"}, status=400)
+        existing_meta = db._parse_principal_meta(existing["meta_json"])
+        existing_role = "bot" if db._is_bot_meta(existing_meta) else str(existing["kind"])
+        _require_owner_or_ai_agent_for_bot_mgmt(request, db, target_role=existing_role)
+
+        dm_rooms_before = [
+            entry["row"]
+            for entry in db.list_rooms_for_principal("owner")
+            if str(entry["row"]["kind"]) == "dm" and str(entry["peer_id"]) == principal_id
+        ]
+        group_rooms_before = [
+            entry["row"]
+            for entry in db.list_rooms_for_principal(principal_id)
+            if str(entry["row"]["kind"]) == "group"
+        ]
+        await ws_hub.disconnect_principal(principal_id, message="principal_deleted")
+        outcome, updated = db.delete_or_archive_principal(principal_id)
+        if outcome == "not_found":
+            return web.json_response({"error": "not_found"}, status=404)
+        for dm_row in dm_rooms_before:
+            await ws_hub.broadcast_room_event("room.removed", dm_row, extra_recipients=["owner"])
+        for grp_row in group_rooms_before:
+            fresh_grp = db.get_room(str(grp_row["id"]))
+            if fresh_grp is not None:
+                await ws_hub.broadcast_room_event("room.updated", fresh_grp)
+        if updated is not None:
+            await ws_hub.broadcast_principal_updated(updated)
+        return web.json_response({"ok": True, "id": principal_id, "mode": outcome})
+
     async def handle_rotate_principal_token(request: web.Request) -> web.Response:
-        require_owner(request)
         principal_id = request.match_info.get("id", "")
         existing = db.get_principal(principal_id)
         if existing is None:
             return web.json_response({"error": "not_found"}, status=404)
         if existing["kind"] != "agent":
             return web.json_response({"error": "not_an_agent"}, status=400)
+        existing_role = "bot" if db._is_bot_meta(db._parse_principal_meta(existing["meta_json"])) else "agent"
+        _require_owner_or_ai_agent_for_bot_mgmt(request, db, target_role=existing_role)
 
         new_token = generate_agent_token()
         updated = db.set_principal_token_hash(principal_id, hash_token(new_token))
@@ -687,7 +1042,7 @@ def create_api_handlers(
         await ws_hub.disconnect_principal(principal_id, message="token_rotated")
         return web.json_response(
             {
-                "principal": serialize_principal(updated, online=ws_hub.is_online(principal_id)),
+                "principal": serialize_principal(updated, online=ws_hub.is_online(principal_id), config=config),
                 "token": new_token,
             }
         )
@@ -914,11 +1269,13 @@ def create_api_handlers(
         rows = db.list_messages(room_id, before_seq=before_seq, after_seq=after_seq, limit=limit)
         reply_ids = [str(r["reply_to_id"]) for r in rows if r["reply_to_id"]]
         reply_map = db.get_messages_by_ids(room_id, reply_ids)
+        reactions_map = db.get_reactions_for_messages(room_id, [str(r["id"]) for r in rows])
 
         serialized = []
         for r in rows:
             item = serialize_message(r)
             item["reply_preview"] = build_reply_preview(reply_map.get(str(r["reply_to_id"]))) if r["reply_to_id"] else None
+            item["reactions"] = reactions_map.get(str(r["id"]), [])
             serialized.append(item)
 
         has_more = False
@@ -1137,9 +1494,14 @@ def create_api_handlers(
             )
 
         matches = db.search_messages(room_id, q, limit=limit)
+        reactions_map = db.get_reactions_for_messages(
+            room_id,
+            [str(entry["row"]["id"]) for entry in matches],
+        )
         results = []
         for entry in matches:
             msg_dict = serialize_message(entry["row"])
+            msg_dict["reactions"] = reactions_map.get(str(entry["row"]["id"]), [])
             results.append(
                 {
                     "message": msg_dict,
@@ -1183,6 +1545,255 @@ def create_api_handlers(
         if changed:
             await ws_hub.broadcast_message_updated(room_row, msg_dict)
         return web.json_response({"message": msg_dict, "retracted": True, "changed": changed})
+
+    async def handle_edit_message(request: web.Request) -> web.Response:
+        """Allow the author bot/agent (or owner) to update a message card in place (no seq/hop bump)."""
+        auth = get_auth(request)
+        room_id = request.match_info.get("id", "")
+        msg_id = request.match_info.get("msg_id", "")
+        room_row = db.get_room(room_id)
+        if room_row is None:
+            return web.json_response({"error": "room_not_found"}, status=404)
+        if not db.is_principal_in_room(room_id, auth.principal_id):
+            return web.json_response({"error": "forbidden"}, status=403)
+        msg_row = db.get_message(msg_id)
+        if msg_row is None or str(msg_row["room_id"]) != room_id:
+            return web.json_response({"error": "message_not_found"}, status=404)
+        if bool(msg_row["retracted"]):
+            return web.json_response({"error": "message_retracted"}, status=409)
+        if not auth.is_owner and str(msg_row["sender_id"]) != auth.principal_id:
+            return web.json_response({"error": "forbidden"}, status=403)
+        body = await _read_json_object(request)
+        try:
+            parts, _asset_ids = _validate_and_normalize_parts(
+                body.get("parts"),
+                db=db,
+                config=config,
+                auth=auth,
+            )
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        updated = db.update_message_parts(msg_id, parts)
+        assert updated is not None
+        msg_dict = serialize_message(updated)
+        await ws_hub.broadcast_message_updated(room_row, msg_dict)
+        return web.json_response({"message": msg_dict})
+
+    async def handle_message_action(request: web.Request) -> web.Response:
+        """Trigger an inline action button click, routed strictly to the message author bot/agent."""
+        auth = get_auth(request)
+        room_id = request.match_info.get("id", "")
+        msg_id = request.match_info.get("msg_id", "")
+        room_row = db.get_room(room_id)
+        if room_row is None:
+            return web.json_response({"error": "room_not_found"}, status=404)
+        if not db.is_principal_in_room(room_id, auth.principal_id):
+            return web.json_response({"error": "forbidden"}, status=403)
+        msg_row = db.get_message(msg_id)
+        if msg_row is None or str(msg_row["room_id"]) != room_id:
+            return web.json_response({"error": "message_not_found"}, status=404)
+        if bool(msg_row["retracted"]):
+            return web.json_response({"error": "message_retracted"}, status=409)
+        body = await _read_json_object(request)
+        action_id = str(body.get("action_id") or "").strip()
+        if not _ACTION_ID_RE.fullmatch(action_id):
+            return web.json_response({"error": "invalid_action_id"}, status=400)
+        try:
+            parts = json.loads(msg_row["parts_json"])
+        except (TypeError, ValueError):
+            parts = []
+        matched_btn: dict[str, Any] | None = None
+        for p in parts if isinstance(parts, list) else []:
+            if isinstance(p, dict) and p.get("type") == "actions":
+                for b in p.get("items") or []:
+                    if isinstance(b, dict) and str(b.get("id") or "") == action_id:
+                        matched_btn = b
+                        break
+        if matched_btn is None:
+            return web.json_response({"error": "action_not_found"}, status=404)
+
+        target_author = str(msg_row["sender_id"])
+        delivered = ws_hub.is_online(target_author)
+        await ws_hub.broadcast_action_clicked(
+            target_author,
+            {
+                "room_id": room_id,
+                "message_id": msg_id,
+                "action_id": action_id,
+                "action_label": str(matched_btn.get("label") or ""),
+                "actor_id": auth.principal_id,
+                "actor_display_name": auth.display_name,
+                "ts": now_ms(),
+            },
+        )
+        return web.json_response({"ok": True, "action_id": action_id, "target_id": target_author, "delivered": delivered})
+
+    async def handle_message_reaction(request: web.Request) -> web.Response:
+        """Toggle/add/remove an allowlisted emoji reaction without bumping seq or bot hops."""
+        auth = get_auth(request)
+        room_id = request.match_info.get("id", "")
+        msg_id = request.match_info.get("msg_id", "")
+        room_row = db.get_room(room_id)
+        if room_row is None:
+            return web.json_response({"error": "room_not_found"}, status=404)
+        if not db.is_principal_in_room(room_id, auth.principal_id):
+            return web.json_response({"error": "forbidden"}, status=403)
+        if not msg_id:
+            return web.json_response({"error": "invalid_message_id"}, status=400)
+
+        body = await _read_json_object(request)
+        emoji = body.get("emoji")
+        if not isinstance(emoji, str) or emoji.strip() not in REACTION_EMOJIS:
+            return web.json_response(
+                {"error": "invalid_reaction_emoji", "allowed": list(REACTION_EMOJIS)},
+                status=400,
+            )
+        emoji_clean = emoji.strip()
+        action_raw = body.get("action", "toggle")
+        if not isinstance(action_raw, str) or action_raw.strip().lower() not in {"toggle", "add", "remove"}:
+            return web.json_response({"error": "invalid_reaction_action"}, status=400)
+        action = action_raw.strip().lower()
+
+        try:
+            reactions, changed, active = db.set_message_reaction(
+                room_id,
+                msg_id,
+                auth.principal_id,
+                emoji_clean,
+                action=action,
+            )
+        except ValueError as exc:
+            err_code = str(exc)
+            status = 409 if err_code == "message_retracted" else 400
+            return web.json_response({"error": err_code}, status=status)
+
+        if reactions is None:
+            return web.json_response({"error": "message_not_found"}, status=404)
+        if changed:
+            await ws_hub.broadcast_message_reactions_updated(room_row, msg_id, reactions)
+        return web.json_response(
+            {
+                "room_id": room_id,
+                "message_id": msg_id,
+                "emoji": emoji_clean,
+                "active": active,
+                "changed": changed,
+                "reactions": reactions,
+            }
+        )
+
+    async def handle_poke(request: web.Request) -> web.Response:
+        """Send a lightweight poke notice with cooldown, optional human-to-agent wake, and DND-aware push."""
+        auth = get_auth(request)
+        room_id = request.match_info.get("id", "")
+        room_row = db.get_room(room_id)
+        if room_row is None:
+            return web.json_response({"error": "room_not_found"}, status=404)
+        if not db.is_principal_in_room(room_id, auth.principal_id):
+            return web.json_response({"error": "forbidden"}, status=403)
+
+        body: dict[str, Any] = {}
+        if request.content_length and request.content_length > 0:
+            body = await _read_json_object(request)
+
+        member_ids = db.get_room_member_ids(room_id)
+        target_raw = body.get("target_id")
+        if isinstance(target_raw, str) and target_raw.strip():
+            target_id = target_raw.strip()
+        elif str(room_row["kind"]) == "dm":
+            target_id = next((m for m in member_ids if m != auth.principal_id), "")
+        else:
+            return web.json_response({"error": "target_id_required"}, status=400)
+
+        if not target_id or target_id not in member_ids:
+            return web.json_response({"error": "target_not_in_room"}, status=400)
+        if target_id == auth.principal_id:
+            return web.json_response({"error": "cannot_poke_self"}, status=400)
+        target_row = db.get_principal(target_id)
+        if target_row is None or str(target_row["kind"]) == "system":
+            return web.json_response({"error": "target_not_found"}, status=404)
+
+        wake_requested = body.get("wake_agent", False)
+        if not isinstance(wake_requested, bool):
+            return web.json_response({"error": "invalid_wake_agent"}, status=400)
+
+        ts = now_ms()
+        cooldown_key = (room_id, auth.principal_id, target_id)
+        last_poke_ts = poke_cooldowns.get(cooldown_key, 0)
+        if ts - last_poke_ts < _POKE_COOLDOWN_MS:
+            retry_after_ms = _POKE_COOLDOWN_MS - (ts - last_poke_ts)
+            return web.json_response(
+                {"error": "poke_cooldown", "retry_after_ms": retry_after_ms},
+                status=429,
+            )
+        poke_cooldowns[cooldown_key] = ts
+        # Periodically prune stale entries to keep the in-memory dict tiny.
+        if len(poke_cooldowns) > 256:
+            cutoff = ts - (_POKE_COOLDOWN_MS * 2)
+            for k in [k for k, v in poke_cooldowns.items() if v < cutoff]:
+                poke_cooldowns.pop(k, None)
+
+        target_kind = str(target_row["kind"])
+        target_name = str(target_row["display_name"] or target_id)
+        actor_kind = auth.principal_kind
+        actor_name = auth.display_name or auth.principal_id
+        suffix = _extract_poke_suffix(target_row, config)
+        notice_text = f"{actor_name} 拍了拍「{target_name}」{suffix}"
+
+        # Only human-initiated explicit wake_agent=true wakes a target agent (prevents bot-poke loops).
+        wake_agent = bool(wake_requested and actor_kind == "human" and target_kind == "agent")
+        dispatch_targets = [target_id] if wake_agent else []
+        # Agent poking human triggers background phone notification outside quiet hours / temp mute.
+        dnd_state = _get_effective_dnd_state(db, config)
+        force_notify = bool(
+            actor_kind == "agent"
+            and target_kind == "human"
+            and not dnd_state["active"]
+        )
+
+        msg_row, _ = db.insert_message(
+            room_id=room_id,
+            sender_id="system",
+            sender_kind="system",
+            parts=[{"type": "notice", "level": "info", "text": notice_text}],
+        )
+        msg_dict = serialize_message(msg_row)
+        poke_meta = {
+            "actor_id": auth.principal_id,
+            "actor_name": actor_name,
+            "actor_kind": actor_kind,
+            "target_id": target_id,
+            "target_name": target_name,
+            "target_kind": target_kind,
+            "text": notice_text,
+            "woke_agent": wake_agent,
+        }
+        updated_room = db.get_room(room_id) or room_row
+        await ws_hub.broadcast_message_created(
+            updated_room,
+            msg_dict,
+            None,
+            None,
+            sender_display_name=actor_name if force_notify else "System",
+            force_notify=force_notify,
+            dispatch_targets=dispatch_targets,
+            member_ids=member_ids,
+            source="poke",
+            wake_agent=wake_agent,
+            poke_meta=poke_meta,
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "room_id": room_id,
+                "message": msg_dict,
+                "poke": poke_meta,
+                "force_notify": force_notify,
+            },
+            status=201,
+        )
 
     async def handle_list_reminders(request: web.Request) -> web.Response:
         auth = get_auth(request)
@@ -1240,12 +1851,31 @@ def create_api_handlers(
         if not isinstance(notify_agent_raw, bool):
             return web.json_response({"error": "invalid_notify_agent"}, status=400)
 
+        target_agent_ids: list[str] | None = None
+        if "target_agent_ids" in body and body.get("target_agent_ids") is not None:
+            raw_targets = body.get("target_agent_ids")
+            if not isinstance(raw_targets, list) or not all(isinstance(x, str) for x in raw_targets):
+                return web.json_response({"error": "invalid_target_agent_ids"}, status=400)
+            cleaned_targets = list(dict.fromkeys(x.strip() for x in raw_targets if x.strip()))
+            if notify_agent_raw:
+                if not cleaned_targets:
+                    return web.json_response({"error": "empty_target_agent_ids"}, status=400)
+                room_member_set = set(db.get_room_member_ids(room_id))
+                for tid in cleaned_targets:
+                    if tid not in room_member_set:
+                        return web.json_response({"error": "invalid_target_agent_ids"}, status=400)
+                    prow = db.get_principal(tid)
+                    if prow is None or str(prow["kind"]) != "agent":
+                        return web.json_response({"error": "invalid_target_agent_ids"}, status=400)
+                target_agent_ids = cleaned_targets
+
         row = db.create_reminder(
             room_id=room_id,
             creator_id=auth.principal_id,
             text=text,
             trigger_at_ms=trigger_at_int,
             notify_agent=notify_agent_raw,
+            target_agent_ids=target_agent_ids,
         )
         if reminder_scheduler is not None:
             reminder_scheduler.wake()
@@ -1339,17 +1969,19 @@ def create_api_handlers(
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
-        # Quiet hours: defer silently without persisting or notifying.
-        if is_in_quiet_hours(config.knock.quiet_hours_start, config.knock.quiet_hours_end):
+        # Quiet hours / temporary mute: defer silently without persisting or notifying.
+        dnd_state = _get_effective_dnd_state(db, config)
+        if dnd_state["active"]:
             return web.json_response(
                 {
                     "sent": False,
                     "deferred": True,
-                    "reason": "quiet_hours",
+                    "reason": "muted" if dnd_state["is_muted_now"] else "quiet_hours",
                     "quiet_hours": {
-                        "start": config.knock.quiet_hours_start,
-                        "end": config.knock.quiet_hours_end,
+                        "start": dnd_state["quiet_hours_start"],
+                        "end": dnd_state["quiet_hours_end"],
                     },
+                    "muted_until_ms": dnd_state["muted_until_ms"],
                 },
                 status=202,
             )
@@ -1452,18 +2084,453 @@ def create_api_handlers(
             return web.json_response({"error": "job_not_found"}, status=404)
         return web.json_response(res)
 
+    async def handle_owner_job_tail(request: web.Request) -> web.Response:
+        """Read-only redacted tail (max 40 lines) of a background job log for owner mobile UI."""
+        require_owner(request)
+        if not config.jobs.enabled or job_manager is None:
+            return web.json_response({"error": "jobs_disabled"}, status=403)
+        job_id = request.match_info.get("job_id", "")
+        lines_raw = request.query.get("lines", "20")
+        try:
+            lines = int(lines_raw)
+        except ValueError:
+            return web.json_response({"error": "invalid_lines"}, status=400)
+        res = await job_manager.get_public_job_tail(job_id, lines=lines)
+        if res is None:
+            return web.json_response({"error": "job_not_found"}, status=404)
+        return web.json_response(res)
+
+    async def handle_list_bookmarks(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        category = str(request.query.get("category") or "all").strip().lower()
+        if category != "all" and category not in BOOKMARK_CATEGORIES:
+            return web.json_response({"error": "invalid_category"}, status=400)
+        limit_raw = _parse_optional_query_int(request, "limit", min_value=1)
+        limit = 100 if limit_raw is None else min(300, limit_raw)
+        rows = db.list_bookmarks(auth.principal_id, category=category, limit=limit)
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                parts = json.loads(r["parts_json"])
+            except (TypeError, ValueError):
+                parts = []
+            room_label = (
+                str(r["room_name"] or "群聊")
+                if str(r["room_kind"]) == "group"
+                else str(r["room_peer_id"] or "私聊")
+            )
+            if str(r["room_kind"]) == "dm" and r["room_peer_id"]:
+                prow = db.get_principal(str(r["room_peer_id"]))
+                if prow is not None:
+                    room_label = str(prow["display_name"] or room_label)
+            items.append(
+                {
+                    "id": str(r["bookmark_id"]),
+                    "room_id": str(r["room_id"]),
+                    "room_kind": str(r["room_kind"]),
+                    "room_label": room_label,
+                    "message_id": str(r["message_id"]),
+                    "seq": int(r["seq"]),
+                    "category": str(r["category"]),
+                    "sender_id": str(r["sender_id"]),
+                    "sender_kind": str(r["sender_kind"]),
+                    "sender_display_name": str(r["sender_display_name"] or r["sender_id"]),
+                    "parts": parts,
+                    "retracted": bool(r["retracted"]),
+                    "message_created_at": int(r["message_created_at"]),
+                    "created_at": int(r["bookmarked_at"]),
+                }
+            )
+        return web.json_response({"bookmarks": items})
+
+    async def handle_add_bookmark(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        body = await _read_json_object(request)
+        room_id = str(body.get("room_id") or "").strip()
+        msg_id = str(body.get("message_id") or "").strip()
+        if not room_id or not msg_id:
+            return web.json_response({"error": "room_id_and_message_id_required"}, status=400)
+        if db.get_room(room_id) is None:
+            return web.json_response({"error": "room_not_found"}, status=404)
+        if not db.is_principal_in_room(room_id, auth.principal_id):
+            return web.json_response({"error": "forbidden"}, status=403)
+        try:
+            row, created = db.add_bookmark(auth.principal_id, room_id, msg_id)
+        except LookupError:
+            return web.json_response({"error": "message_not_found"}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        return web.json_response(
+            {
+                "bookmark": {
+                    "id": str(row["id"]),
+                    "room_id": str(row["room_id"]),
+                    "message_id": str(row["message_id"]),
+                    "category": str(row["category"]),
+                    "created_at": int(row["created_at"]),
+                },
+                "created": created,
+            },
+            status=201 if created else 200,
+        )
+
+    async def handle_remove_bookmark(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        target_id = request.match_info.get("id", "").strip()
+        if not target_id:
+            return web.json_response({"error": "invalid_bookmark_id"}, status=400)
+        removed = db.remove_bookmark(auth.principal_id, target_id)
+        if not removed:
+            return web.json_response({"error": "not_found"}, status=404)
+        return web.json_response({"ok": True, "removed": True})
+
+    async def handle_get_dnd_settings(request: web.Request) -> web.Response:
+        require_owner(request)
+        return web.json_response({"dnd": _get_effective_dnd_state(db, config)})
+
+    async def handle_patch_dnd_settings(request: web.Request) -> web.Response:
+        require_owner(request)
+        body = await _read_json_object(request)
+        updates: dict[str, Any] = {}
+        if "enabled" in body:
+            if not isinstance(body["enabled"], bool):
+                return web.json_response({"error": "invalid_enabled"}, status=400)
+            updates["dnd_enabled"] = body["enabled"]
+        for req_key, db_key in (("quiet_hours_start", "dnd_start"), ("quiet_hours_end", "dnd_end")):
+            if req_key in body:
+                val = body[req_key]
+                if not isinstance(val, str) or not _HHMM_VALID_RE.fullmatch(val.strip()):
+                    return web.json_response({"error": f"invalid_{req_key}"}, status=400)
+                updates[db_key] = val.strip()
+        if body.get("clear_mute") is True:
+            updates["dnd_muted_until_ms"] = None
+        elif "mute_minutes" in body:
+            mm = body["mute_minutes"]
+            if isinstance(mm, bool) or not isinstance(mm, (int, float)) or mm < 0 or mm > 10_080:
+                return web.json_response({"error": "invalid_mute_minutes"}, status=400)
+            updates["dnd_muted_until_ms"] = now_ms() + int(round(float(mm) * 60_000.0)) if mm > 0 else None
+        elif "muted_until_ms" in body:
+            mu = body["muted_until_ms"]
+            if mu is None:
+                updates["dnd_muted_until_ms"] = None
+            elif isinstance(mu, bool) or not isinstance(mu, (int, float)) or mu < 0:
+                return web.json_response({"error": "invalid_muted_until_ms"}, status=400)
+            else:
+                updates["dnd_muted_until_ms"] = int(mu) if mu > 0 else None
+        db.set_settings(updates)
+        return web.json_response({"dnd": _get_effective_dnd_state(db, config)})
+
+    def _build_storage_health_payload() -> dict[str, Any]:
+        db_bytes = 0
+        for p in (
+            config.db_path,
+            config.db_path.with_name(f"{config.db_path.name}-wal"),
+            config.db_path.with_name(f"{config.db_path.name}-shm"),
+        ):
+            if p.is_file():
+                try:
+                    db_bytes += int(p.stat().st_size)
+                except OSError:
+                    pass
+        assets_bytes, assets_count = _compute_dir_usage(config.assets_dir)
+        backups_dir = config.data_dir / "backups"
+        backups = _list_backups_info(backups_dir)
+        backups_bytes = sum(int(b["size_bytes"]) for b in backups)
+        usage = shutil.disk_usage(config.data_dir)
+        msg_cnt_row = db.query_one("SELECT COUNT(*) AS cnt FROM messages")
+        return {
+            "db_bytes": db_bytes,
+            "message_count": int(msg_cnt_row["cnt"]) if msg_cnt_row is not None else 0,
+            "assets_bytes": assets_bytes,
+            "assets_count": assets_count,
+            "backups_count": len(backups),
+            "backups_bytes": backups_bytes,
+            "latest_backup": backups[0] if backups else None,
+            "backups_keep_max": _MAX_BACKUPS_KEEP,
+            "disk_free_bytes": int(usage.free),
+            "disk_total_bytes": int(usage.total),
+        }
+
+    async def handle_storage_health(request: web.Request) -> web.Response:
+        require_owner(request)
+        return web.json_response(_build_storage_health_payload())
+
+    async def handle_create_backup(request: web.Request) -> web.Response:
+        require_owner(request)
+        backups_dir = config.data_dir / "backups"
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
+        target = backups_dir / f"chat_{stamp}.db"
+        if target.exists():
+            target = backups_dir / f"chat_{stamp}_{now_ms() % 1000:03d}.db"
+        db.backup_to_file(target)
+        # Keep only the latest `_MAX_BACKUPS_KEEP` backups.
+        existing = sorted(backups_dir.glob("chat_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+        pruned = 0
+        for stale in existing[_MAX_BACKUPS_KEEP:]:
+            try:
+                stale.unlink(missing_ok=True)
+                pruned += 1
+            except OSError:
+                pass
+        st = target.stat()
+        return web.json_response(
+            {
+                "backup": {
+                    "name": target.name,
+                    "size_bytes": int(st.st_size),
+                    "created_at": int(st.st_mtime * 1000),
+                },
+                "pruned": pruned,
+                "storage": _build_storage_health_payload(),
+            },
+            status=201,
+        )
+
+    async def handle_export_room(request: web.Request) -> web.Response:
+        require_owner(request)
+        room_id = request.match_info.get("id", "").strip()
+        room_row = db.get_room(room_id)
+        if room_row is None:
+            return web.json_response({"error": "room_not_found"}, status=404)
+        fmt = str(request.query.get("format") or "markdown").strip().lower()
+        if fmt not in {"json", "markdown", "md"}:
+            return web.json_response({"error": "invalid_format"}, status=400)
+        is_json = fmt == "json"
+
+        rows = db.list_all_room_messages_for_export(room_id)
+        if str(room_row["kind"]) == "group":
+            room_title = str(room_row["name"] or room_id)
+        else:
+            peer_row = db.get_principal(str(room_row["peer_id"]))
+            room_title = str(peer_row["display_name"] if peer_row is not None else room_row["peer_id"])
+        safe_slug = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "_", room_title).strip("_") or room_id
+        stamp = datetime.now().astimezone().strftime("%Y%m%d")
+
+        if is_json:
+            payload = {
+                "room_id": room_id,
+                "room_kind": str(room_row["kind"]),
+                "room_title": room_title,
+                "exported_at": now_ms(),
+                "message_count": len(rows),
+                "messages": [
+                    {
+                        **serialize_message(r),
+                        "sender_display_name": str(r["sender_display_name"] or r["sender_id"]),
+                    }
+                    for r in rows
+                ],
+            }
+            content = json.dumps(payload, ensure_ascii=False, indent=2)
+            filename = f"agentchat_{safe_slug}_{stamp}.json"
+            ctype = "application/json"
+        else:
+            lines = [
+                f"# {room_title} · 聊天记录导出",
+                "",
+                f"- 房间 ID：`{room_id}`",
+                f"- 类型：`{room_row['kind']}`",
+                f"- 消息数：{len(rows)}",
+                "",
+                "---",
+                "",
+            ]
+            for r in rows:
+                try:
+                    parts = json.loads(r["parts_json"])
+                except (TypeError, ValueError):
+                    parts = []
+                body_text = _format_parts_as_markdown(parts)
+                dt_str = datetime.fromtimestamp(int(r["created_at"]) / 1000.0).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                sender = str(r["sender_display_name"] or r["sender_id"])
+                if str(r["sender_kind"]) == "system":
+                    lines.append(f"> `[{dt_str}]` {body_text}")
+                else:
+                    lines.append(f"**{sender}** `{dt_str}`")
+                    lines.append("")
+                    lines.append(body_text or "(空)")
+                lines.append("")
+            content = "\n".join(lines)
+            filename = f"agentchat_{safe_slug}_{stamp}.md"
+            ctype = "text/markdown"
+
+        from urllib.parse import quote as _quote
+
+        ascii_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "export.txt"
+        resp = web.Response(text=content, content_type=ctype, charset="utf-8")
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Content-Disposition"] = (
+            f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{_quote(filename, safe="")}'
+        )
+        return resp
+
+    # ------------------------------------------------------------------
+    # Wave 3: Moments (QQ-Space style feed, max 4 images) & Weekly Stats
+    # ------------------------------------------------------------------
+
+    def _serialize_moment_row(
+        row: Any,
+        *,
+        likes: list[dict[str, str]],
+        comments: list[dict[str, Any]],
+        viewer_id: str,
+    ) -> dict[str, Any]:
+        try:
+            raw_images = json.loads(row["images_json"])
+        except (TypeError, ValueError):
+            raw_images = []
+        image_ids = [str(x) for x in raw_images if isinstance(x, str) and x.strip()][:4]
+        images = [{"asset_id": aid, "url": f"/api/assets/{aid}"} for aid in image_ids]
+        return {
+            "id": str(row["id"]),
+            "author_id": str(row["author_id"]),
+            "author_kind": str(row["author_kind"]),
+            "author_display_name": str(row["author_display_name"] or row["author_id"]),
+            "author_avatar_asset_id": row["author_avatar_asset_id"],
+            "author_avatar_emoji": row["author_avatar_emoji"],
+            "text": str(row["text"] or ""),
+            "images": images,
+            "likes": likes,
+            "like_count": len(likes),
+            "liked_by_me": any(l["principal_id"] == viewer_id for l in likes),
+            "comments": comments,
+            "created_at": int(row["created_at"]),
+        }
+
+    async def handle_list_moments(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        limit_raw = _parse_optional_query_int(request, "limit", min_value=1)
+        limit = 30 if limit_raw is None else min(100, limit_raw)
+        before_ts = _parse_optional_query_int(request, "before_ts", min_value=1)
+        rows = db.list_moments(limit=limit, before_ts=before_ts)
+        ids = [str(r["id"]) for r in rows]
+        likes_map = db.get_likes_for_moments(ids)
+        comments_map = db.get_comments_for_moments(ids)
+        items = [
+            _serialize_moment_row(
+                r,
+                likes=likes_map.get(str(r["id"]), []),
+                comments=comments_map.get(str(r["id"]), []),
+                viewer_id=auth.principal_id,
+            )
+            for r in rows
+        ]
+        next_before = int(rows[-1]["created_at"]) if len(rows) == limit else None
+        return web.json_response({"moments": items, "next_before_ts": next_before})
+
+    async def handle_create_moment(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        body = await _read_json_object(request)
+        text = str(body.get("text") or "").strip()
+        if len(text) > 2000:
+            return web.json_response({"error": "text_too_long"}, status=400)
+        raw_images = body.get("image_asset_ids")
+        image_ids: list[str] = []
+        if raw_images is not None:
+            if not isinstance(raw_images, list) or not all(isinstance(x, str) for x in raw_images):
+                return web.json_response({"error": "invalid_image_asset_ids"}, status=400)
+            image_ids = list(dict.fromkeys(x.strip() for x in raw_images if x.strip()))
+            if len(image_ids) > 4:
+                return web.json_response({"error": "too_many_images", "max_images": 4}, status=400)
+            for aid in image_ids:
+                arow = db.get_asset(aid)
+                if arow is None:
+                    return web.json_response({"error": "asset_not_found", "asset_id": aid}, status=404)
+                if not db.can_access_asset(arow, auth.principal_id):
+                    return web.json_response({"error": "forbidden", "asset_id": aid}, status=403)
+                if not str(arow["mime_type"] or "").startswith("image/"):
+                    return web.json_response({"error": "only_images_allowed", "asset_id": aid}, status=400)
+        if not text and not image_ids:
+            return web.json_response({"error": "empty_moment"}, status=400)
+
+        created_row = db.create_moment(author_id=auth.principal_id, text=text, image_asset_ids=image_ids)
+        rows = db.list_moments(limit=1)
+        target_row = next((r for r in rows if str(r["id"]) == str(created_row["id"])), None)
+        if target_row is None:
+            all_rows = db.list_moments(limit=20)
+            target_row = next((r for r in all_rows if str(r["id"]) == str(created_row["id"])), None)
+        if target_row is not None:
+            payload = _serialize_moment_row(target_row, likes=[], comments=[], viewer_id=auth.principal_id)
+        else:
+            payload = {"id": str(created_row["id"]), "author_id": auth.principal_id, "text": text, "images": [], "likes": [], "like_count": 0, "liked_by_me": False, "comments": [], "created_at": int(created_row["created_at"])}
+        await ws_hub.broadcast_moment_event("moment.created", {"moment": payload})
+        return web.json_response({"moment": payload}, status=201)
+
+    async def handle_delete_moment(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        moment_id = request.match_info.get("id", "").strip()
+        if not moment_id:
+            return web.json_response({"error": "invalid_moment_id"}, status=400)
+        try:
+            removed = db.delete_moment(moment_id, requester_id=auth.principal_id, is_owner=auth.is_owner)
+        except PermissionError:
+            return web.json_response({"error": "forbidden"}, status=403)
+        if not removed:
+            return web.json_response({"error": "moment_not_found"}, status=404)
+        await ws_hub.broadcast_moment_event("moment.deleted", {"moment_id": moment_id})
+        return web.json_response({"ok": True, "deleted": True})
+
+    async def handle_toggle_moment_like(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        moment_id = request.match_info.get("id", "").strip()
+        if not moment_id:
+            return web.json_response({"error": "invalid_moment_id"}, status=400)
+        try:
+            liked, likes = db.toggle_moment_like(moment_id, auth.principal_id)
+        except LookupError:
+            return web.json_response({"error": "moment_not_found"}, status=404)
+        await ws_hub.broadcast_moment_event(
+            "moment.updated",
+            {"moment_id": moment_id, "likes": likes, "like_count": len(likes)},
+        )
+        return web.json_response({"moment_id": moment_id, "liked": liked, "likes": likes, "like_count": len(likes)})
+
+    async def handle_add_moment_comment(request: web.Request) -> web.Response:
+        auth = get_auth(request)
+        moment_id = request.match_info.get("id", "").strip()
+        if not moment_id:
+            return web.json_response({"error": "invalid_moment_id"}, status=400)
+        body = await _read_json_object(request)
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return web.json_response({"error": "text_required"}, status=400)
+        if len(text) > 500:
+            return web.json_response({"error": "text_too_long"}, status=400)
+        try:
+            comment = db.add_moment_comment(moment_id, auth.principal_id, text)
+        except LookupError:
+            return web.json_response({"error": "moment_not_found"}, status=404)
+        await ws_hub.broadcast_moment_event(
+            "moment.updated",
+            {"moment_id": moment_id, "comment": comment},
+        )
+        return web.json_response({"moment_id": moment_id, "comment": comment}, status=201)
+
+    async def handle_weekly_stats(request: web.Request) -> web.Response:
+        require_owner(request)
+        days_raw = _parse_optional_query_int(request, "days", min_value=1)
+        days = 7 if days_raw is None else min(90, days_raw)
+        stats = db.get_weekly_stats(days=days)
+        stats["jobs"] = job_manager.count_recent_jobs(days=days) if job_manager is not None else {
+            "total": 0, "succeeded": 0, "failed": 0, "cancelled": 0, "active": 0
+        }
+        return web.json_response(stats)
+
     return {
         "pair": handle_pair,
         "logout": handle_logout,
         "me": handle_me,
         "patch_me_profile": handle_patch_me_profile,
         "patch_me_status": handle_patch_me_status,
+        "patch_me_commands": handle_patch_me_commands,
         "create_pairing_code": handle_create_pairing_code,
         "list_devices": handle_list_devices,
         "revoke_device": handle_revoke_device,
         "list_principals": handle_list_principals,
         "create_principal": handle_create_principal,
         "patch_principal": handle_patch_principal,
+        "delete_principal": handle_delete_principal,
         "rotate_principal_token": handle_rotate_principal_token,
         "list_rooms": handle_list_rooms,
         "create_room": handle_create_room,
@@ -1474,6 +2541,10 @@ def create_api_handlers(
         "send_message": handle_send_message,
         "search_messages": handle_search_messages,
         "retract_message": handle_retract_message,
+        "edit_message": handle_edit_message,
+        "message_action": handle_message_action,
+        "message_reaction": handle_message_reaction,
+        "poke": handle_poke,
         "mark_read": handle_mark_read,
         "list_reminders": handle_list_reminders,
         "create_reminder": handle_create_reminder,
@@ -1487,6 +2558,21 @@ def create_api_handlers(
         "agent_knock": handle_agent_knock,
         "owner_list_jobs": handle_owner_list_jobs,
         "owner_cancel_job": handle_owner_cancel_job,
+        "owner_job_tail": handle_owner_job_tail,
+        "list_bookmarks": handle_list_bookmarks,
+        "add_bookmark": handle_add_bookmark,
+        "remove_bookmark": handle_remove_bookmark,
+        "get_dnd_settings": handle_get_dnd_settings,
+        "patch_dnd_settings": handle_patch_dnd_settings,
+        "storage_health": handle_storage_health,
+        "create_backup": handle_create_backup,
+        "export_room": handle_export_room,
+        "list_moments": handle_list_moments,
+        "create_moment": handle_create_moment,
+        "delete_moment": handle_delete_moment,
+        "toggle_moment_like": handle_toggle_moment_like,
+        "add_moment_comment": handle_add_moment_comment,
+        "weekly_stats": handle_weekly_stats,
     }
 
 

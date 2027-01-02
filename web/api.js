@@ -340,12 +340,32 @@ export class AgentChatClient {
     return this.request("GET", "/api/principals");
   }
 
-  createPrincipal({ id, displayName, avatarEmoji = null, description = null, meta = null } = {}) {
-    const body = { id, display_name: displayName };
+  createPrincipal({ id, displayName, avatarEmoji = null, description = null, role = "agent", meta = null } = {}) {
+    const body = { id, display_name: displayName, role };
     if (avatarEmoji) body.avatar_emoji = avatarEmoji;
     if (description) body.description = description;
     if (meta && typeof meta === "object") body.meta = meta;
     return this.request("POST", "/api/principals", { json: body });
+  }
+
+  updatePrincipal(id, updates = {}) {
+    return this.request("PATCH", `/api/principals/${encodeURIComponent(id)}`, { json: updates });
+  }
+
+  deletePrincipal(id) {
+    return this.request("DELETE", `/api/principals/${encodeURIComponent(id)}`);
+  }
+
+  rotatePrincipalToken(id) {
+    return this.request("POST", `/api/principals/${encodeURIComponent(id)}/rotate-token`, { json: {} });
+  }
+
+  triggerMessageAction(roomId, msgId, actionId) {
+    return this.request(
+      "POST",
+      `/api/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(msgId)}/action`,
+      { json: { action_id: actionId } }
+    );
   }
 
   listRooms({ timeoutMs = 0 } = {}) {
@@ -424,6 +444,65 @@ export class AgentChatClient {
     );
   }
 
+  toggleReaction(roomId, messageId, emoji, { action = "toggle" } = {}) {
+    return this.request(
+      "POST",
+      `/api/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/reactions`,
+      { json: { emoji, action } }
+    );
+  }
+
+  poke(roomId, { targetId = null, wakeAgent = false } = {}) {
+    const body = { wake_agent: Boolean(wakeAgent) };
+    if (targetId) body.target_id = String(targetId);
+    return this.request("POST", `/api/rooms/${encodeURIComponent(roomId)}/poke`, {
+      json: body,
+    });
+  }
+
+  async fetchTextAsset(path, { maxBytes = 1024 * 1024, timeoutMs = 15000 } = {}) {
+    const serverOrigin = this.serverUrl || (typeof window !== "undefined" ? window.location.origin : "");
+    if (isCacheableMediaPath(path)) {
+      const cachedBlob = await getCachedMediaBlob(serverOrigin, path);
+      if (cachedBlob) {
+        if (cachedBlob.size > maxBytes) {
+          throw new ApiError(413, "preview_too_large", { size: cachedBlob.size, maxBytes });
+        }
+        const buf = await cachedBlob.arrayBuffer();
+        return new TextDecoder("utf-8", { fatal: false }).decode(buf);
+      }
+    }
+    const controller = timeoutMs > 0 && typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timerId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    let res;
+    try {
+      res = await fetch(this.buildUrl(path), {
+        headers: this._authHeaders(),
+        credentials: this.useCookie ? "same-origin" : "omit",
+        signal: controller ? controller.signal : undefined,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") throw new ApiError(0, "request_timeout");
+      throw err;
+    } finally {
+      if (timerId !== null) clearTimeout(timerId);
+    }
+    if (!res.ok) throw new ApiError(res.status, `media_${res.status}`);
+    const contentLen = Number(res.headers.get("Content-Length") || 0);
+    if (contentLen > maxBytes) {
+      throw new ApiError(413, "preview_too_large", { size: contentLen, maxBytes });
+    }
+    const blob = await res.blob();
+    if (blob.size > maxBytes) {
+      throw new ApiError(413, "preview_too_large", { size: blob.size, maxBytes });
+    }
+    if (isCacheableMediaPath(path) && res.status === 200) {
+      putCachedMediaBlob(serverOrigin, path, blob);
+    }
+    const buf = await blob.arrayBuffer();
+    return new TextDecoder("utf-8", { fatal: false }).decode(buf);
+  }
+
   listReminders({ roomId = null, status = "pending" } = {}) {
     const params = new URLSearchParams();
     if (roomId) params.set("room_id", String(roomId));
@@ -431,8 +510,11 @@ export class AgentChatClient {
     return this.request("GET", `/api/reminders?${params.toString()}`);
   }
 
-  createReminder({ roomId, text, triggerAtMs, delaySeconds, notifyAgent = false } = {}) {
+  createReminder({ roomId, text, triggerAtMs, delaySeconds, notifyAgent = false, targetAgentIds = null } = {}) {
     const body = { room_id: roomId, text, notify_agent: Boolean(notifyAgent) };
+    if (notifyAgent && Array.isArray(targetAgentIds) && targetAgentIds.length > 0) {
+      body.target_agent_ids = targetAgentIds;
+    }
     if (triggerAtMs != null) body.trigger_at_ms = triggerAtMs;
     else if (delaySeconds != null) body.delay_seconds = delaySeconds;
     return this.request("POST", "/api/reminders", { json: body });
@@ -451,6 +533,51 @@ export class AgentChatClient {
 
   cancelJob(jobId) {
     return this.request("POST", `/api/jobs/${encodeURIComponent(jobId)}/cancel`);
+  }
+
+  getJobTail(jobId, { lines = 20 } = {}) {
+    const params = new URLSearchParams({ lines: String(lines) });
+    return this.request("GET", `/api/jobs/${encodeURIComponent(jobId)}/tail?${params.toString()}`);
+  }
+
+  // Bookmarks
+  listBookmarks({ category = "all", limit = 100 } = {}) {
+    const params = new URLSearchParams({ category: String(category || "all"), limit: String(limit) });
+    return this.request("GET", `/api/bookmarks?${params.toString()}`);
+  }
+
+  addBookmark(roomId, messageId) {
+    return this.request("POST", "/api/bookmarks", {
+      json: { room_id: roomId, message_id: messageId },
+    });
+  }
+
+  removeBookmark(idOrMessageId) {
+    return this.request("DELETE", `/api/bookmarks/${encodeURIComponent(idOrMessageId)}`);
+  }
+
+  // Runtime DND / quiet hours / temporary mute
+  getDndSettings() {
+    return this.request("GET", "/api/settings/dnd");
+  }
+
+  updateDndSettings(updates = {}) {
+    return this.request("PATCH", "/api/settings/dnd", { json: updates });
+  }
+
+  // Storage health, online backup & room export (owner)
+  getStorageHealth() {
+    return this.request("GET", "/api/admin/health-storage");
+  }
+
+  createBackup() {
+    return this.request("POST", "/api/admin/backup");
+  }
+
+  exportRoomHistory(roomId, format = "markdown", fallbackName = "chat-export", options = {}) {
+    const ext = format === "json" ? "json" : "md";
+    const path = `/api/rooms/${encodeURIComponent(roomId)}/export?format=${encodeURIComponent(format)}`;
+    return this.downloadFile(path, `${fallbackName}.${ext}`, options);
   }
 
   // Assets
@@ -472,6 +599,38 @@ export class AgentChatClient {
   // Stickers
   listStickers() {
     return this.request("GET", "/api/stickers");
+  }
+
+  // Wave 3: Moments feed & Weekly stats
+  listMoments({ limit = 30, beforeTs = null } = {}) {
+    const params = new URLSearchParams();
+    params.set("limit", String(limit));
+    if (beforeTs != null) params.set("before_ts", String(beforeTs));
+    return this.request("GET", `/api/moments?${params.toString()}`);
+  }
+
+  createMoment({ text = "", imageAssetIds = [] } = {}) {
+    return this.request("POST", "/api/moments", {
+      json: { text, image_asset_ids: imageAssetIds },
+    });
+  }
+
+  deleteMoment(momentId) {
+    return this.request("DELETE", `/api/moments/${encodeURIComponent(momentId)}`);
+  }
+
+  toggleMomentLike(momentId) {
+    return this.request("POST", `/api/moments/${encodeURIComponent(momentId)}/like`, { json: {} });
+  }
+
+  addMomentComment(momentId, text) {
+    return this.request("POST", `/api/moments/${encodeURIComponent(momentId)}/comments`, {
+      json: { text },
+    });
+  }
+
+  getWeeklyStats({ days = 7 } = {}) {
+    return this.request("GET", `/api/stats/weekly?days=${encodeURIComponent(days)}`);
   }
 
   // External theme CSS discovery (optional, read-only)
@@ -544,32 +703,41 @@ export class AgentChatClient {
     return promise;
   }
 
-  async downloadFile(path, filename) {
+  async downloadFile(path, filename, { onProgress } = {}) {
+    const safeName = filename || "download";
     const native = typeof window !== "undefined" ? window.AgentChatNative : null;
     if (!this.useCookie && native && typeof native.downloadFile === "function") {
-      await native.downloadFile({
+      const result = await native.downloadFile({
         url: this.buildUrl(path),
-        filename: filename || "download",
+        filename: safeName,
         token: this.bearerToken,
+        onProgress,
       });
-      return;
+      return result || { state: "done", savedName: safeName, via: "native" };
     }
     if (this.useCookie) {
+      if (typeof onProgress === "function") {
+        onProgress({ state: "started", loaded: 0, total: -1, percent: null });
+      }
       const a = document.createElement("a");
       a.href = this.buildUrl(path);
-      a.download = filename || "download";
+      a.download = safeName;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      return;
+      return { state: "queued", savedName: safeName, via: "browser" };
+    }
+    if (typeof onProgress === "function") {
+      onProgress({ state: "started", loaded: 0, total: -1, percent: null });
     }
     const blobUrl = await this.resolveMediaUrl(path);
     const a = document.createElement("a");
     a.href = blobUrl;
-    a.download = filename || "download";
+    a.download = safeName;
     document.body.appendChild(a);
     a.click();
     a.remove();
+    return { state: "queued", savedName: safeName, via: "blob" };
   }
 
   clearBlobCache() {
