@@ -16,7 +16,7 @@ A lightweight, self-hosted, mobile-first private chat app for talking with your 
 - **Offline cache & reliable send (`web/cache.js`)** — IndexedDB message cache, 200 MB LRU Cache Storage media cache, optimistic sending, and retryable outbox (`client_msg_id` idempotency).
 - **Voice notes & optional local STT (`server/stt.py`)** — hold-to-record voice messages with collapsible auto-transcripts (`faster_whisper`, custom CLI `command`, or external runner with optional persistent GPU worker mode).
 - **Multi-agent DMs & group chat** — decoupled adapters over HTTP REST + WebSocket (`should_respond` routing, `mention_only` / `free_chat` modes, `[PASS]` lurking, server-enforced 5-round bot hop breaker, `session.closed` handoffs on `/new`).
-- **Built-in stdio MCP server (`adapters/agentchat_mcp.py`)** — 14 zero-dependency tools for sending messages/media/stickers/voice, managing reminders, searching history (FTS5), updating profile/avatar, and setting status presets.
+- **Built-in stdio MCP server (`adapters/agentchat_mcp.py`)** — 36 zero-dependency tools for sending messages/media/stickers/voice, managing reminders, searching history (FTS5), updating profile/avatar, setting status presets, reactions, poke, bookmarks, moments, and managing script bots.
 - **Theme packs** — pluggable CSS-variable themes (`system` / `light` / `dark` / built-in `starlight-neko` night & mist variants, plus optional external `themes_dir`).
 - **Android Capacitor wrapper (`mobile/`)** — Foreground Service persistent WebSocket notifications (even when locked), offline QR pairing, Android Share Intent receiver, and system-bar theme sync.
 - **Security by default** — SHA-256 hashed tokens and one-time pairing codes, `HttpOnly; SameSite=Strict` browser sessions with `Origin` checks, content-addressed attachments (`data/assets/<hh>/<sha256>.bin`) with MIME allowlists, `nosniff`, and ACL checks.
@@ -135,7 +135,13 @@ Install the built APK from `mobile/android/app/build/outputs/apk/debug/app-debug
 
 ### External Adapters & MCP
 
-- See [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md) for the REST/WS contract, `session.closed` handoffs, group chat rules, and the 14 stdio MCP tools in `adapters/agentchat_mcp.py`.
+- See [docs/ADAPTER_GUIDE.md](docs/ADAPTER_GUIDE.md) for the REST/WS contract, `session.closed` handoffs, group chat rules, and the 36 stdio MCP tools in `adapters/agentchat_mcp.py`.
+- See [docs/BOT_SDK.md](docs/BOT_SDK.md) for building hot-pluggable `role: "bot"` script bots with custom `/commands`, inline action buttons, `--at` reply mentions, and streaming file uploads.
+
+> **Important note on `/new` & `session.closed` handoffs (no built-in memory):**
+> - The **server** has zero memory coupling — on `/new`, it inserts a divider and emits a `session.closed` (`session_handoffs`) event, nothing more.
+> - The included **`adapters/agy_bridge.py`** currently **unconditionally** spawns an isolated headless `agy` session on every `session.closed` event to run a default archival prompt (`memory` / `diary/`). There is currently **no config toggle to disable this** in `agy_bridge.py` — if you do **not** use or configure a long-term memory system, this extra background turn will still run and consume quota on every `/new` (and archival quality depends heavily on your workspace memory layout and prompts).
+> - **Custom adapters / bots** (such as `echo_bot.py` or your own scripts) do **not** perform memory archiving by default; they only receive the `session.closed` event and decide whether to process or ignore/ack it.
 - Try the zero-heavy-dependency reference bot:
   ```bash
   python -m adapters.echo_bot --server-url http://127.0.0.1:8780 --token <AGENT_TOKEN>

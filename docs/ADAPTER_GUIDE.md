@@ -150,7 +150,12 @@ Content-Type: application/json
 
 ## 5. 散会小票（`session.closed`）机制
 
-AgentChat 不托管任何 Agent 的长期记忆，只负责“散会敲钟”。
+AgentChat **服务端**不托管任何 Agent 的长期记忆，只负责“散会敲钟”。
+
+> **重要避坑说明（不需要长期记忆系统的用户必看）：**
+> - **服务端行为**：用户发 `/new` 时始终落一条 `session_handoffs` 记录并推送 `session.closed` 事件，本身零记忆耦合、不会替你总结或存记忆。
+> - **`adapters/agy_bridge.py` 默认行为**：目前内置了 `_handoff_worker`，**没有关闭开关**——每次收到 `session.closed` 都会在后台**无条件新拉起一轮静默会话**执行默认归档提示词（尝试补记进 `memory` / `diary/`）。如果你**没有配置长期记忆系统**或不需要归档，这会在每次 `/new` 后额外消耗一轮会话额度，且归档质量高度依赖各自工作区的记忆结构与提示词模板。不需要归档时请按需修改 `agy_bridge.py` 跳过小票逻辑或直接 `ack`。
+> - **自定义适配器 / Bot**：默认**不包含**任何归档记忆功能，收到 `session.closed` 后可按需忽略或直接调用 `ack`。
 
 当用户发送 `/new`（或 `@某位 /new`）时：
 1. 服务端为目标 Agent 写入一条 `session_handoffs` 记录（不重叠 `[from_seq, to_seq]` 区间），并推送 WS 事件：
