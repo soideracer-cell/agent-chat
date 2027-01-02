@@ -8,6 +8,7 @@
   let pendingOpenRoomId = null;
   let pendingPairingUri = null;
   let pendingSharesReady = false;
+  const pendingDownloads = new Map();
 
   function chunkedReadSharedFile(meta) {
     const b = rawBridge();
@@ -126,6 +127,29 @@
     },
     onAppBackgroundState() {
       // Foreground suppression is tracked natively inside MainActivity.
+    },
+    onDownloadEvent(payload) {
+      if (!payload || !payload.id) return;
+      const entry = pendingDownloads.get(payload.id);
+      if (!entry) return;
+      if (payload.state === "started" || payload.state === "progress") {
+        if (typeof entry.onProgress === "function") {
+          try {
+            entry.onProgress(payload);
+          } catch {
+            // Ignore UI listener errors
+          }
+        }
+        return;
+      }
+      pendingDownloads.delete(payload.id);
+      if (payload.state === "done") {
+        entry.resolve(payload);
+      } else {
+        const err = new Error(payload.error || "download_failed");
+        err.payload = payload;
+        entry.reject(err);
+      }
     },
   };
 
@@ -275,15 +299,48 @@
       }
     },
 
-    downloadFile({ url, filename, token }) {
+    vibrate(durationMs = 30) {
       const b = rawBridge();
-      if (!b || typeof b.downloadFile !== "function") {
+      if (!b || typeof b.vibrate !== "function") return false;
+      try {
+        const ms = Math.max(5, Math.min(120, Math.round(Number(durationMs) || 30)));
+        b.vibrate(ms);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    downloadFile({ url, filename, token, onProgress }) {
+      const b = rawBridge();
+      if (!b || (typeof b.downloadFileWithProgress !== "function" && typeof b.downloadFile !== "function")) {
         return Promise.reject(new Error("native_download_unavailable"));
+      }
+      if (typeof b.downloadFileWithProgress === "function") {
+        const id = `dl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        return new Promise((resolve, reject) => {
+          pendingDownloads.set(id, { resolve, reject, onProgress });
+          try {
+            const ok = b.downloadFileWithProgress(
+              id,
+              String(url || ""),
+              String(filename || "download"),
+              String(token || "")
+            );
+            if (!ok) {
+              pendingDownloads.delete(id);
+              reject(new Error("download_failed"));
+            }
+          } catch (err) {
+            pendingDownloads.delete(id);
+            reject(err);
+          }
+        });
       }
       return new Promise((resolve, reject) => {
         try {
           const ok = b.downloadFile(String(url || ""), String(filename || "download"), String(token || ""));
-          if (ok) resolve();
+          if (ok) resolve({ state: "queued", savedName: filename || "download", legacy: true });
           else reject(new Error("download_failed"));
         } catch (err) {
           reject(err);

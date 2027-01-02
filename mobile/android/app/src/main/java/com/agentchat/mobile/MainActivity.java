@@ -67,6 +67,7 @@ public class MainActivity extends BridgeActivity {
     private static final long MAX_SHARED_FILE_BYTES = 50L * 1024L * 1024L;
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(2);
     private final Map<String, File> sharedFilesMap = new ConcurrentHashMap<>();
     private final List<JSONObject> pendingShares = Collections.synchronizedList(new ArrayList<>());
 
@@ -108,7 +109,7 @@ public class MainActivity extends BridgeActivity {
 
         downloadClient = new OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
             .build();
 
         WebView webView = getBridge() != null ? getBridge().getWebView() : null;
@@ -239,6 +240,7 @@ public class MainActivity extends BridgeActivity {
     public void onDestroy() {
         SessionStore.isAppInForeground = false;
         ioExecutor.shutdownNow();
+        downloadExecutor.shutdownNow();
         super.onDestroy();
     }
 
@@ -500,12 +502,29 @@ public class MainActivity extends BridgeActivity {
     }
 
     public boolean downloadFileWithBearer(String url, String filename, String token) {
-        if (url == null || url.isEmpty()) return false;
+        return downloadFileWithBearer("", url, filename, token);
+    }
+
+    public boolean downloadFileWithBearer(String downloadId, String url, String filename, String token) {
+        final String id = downloadId != null ? downloadId.trim() : "";
+        if (url == null || url.isEmpty()) {
+            if (!id.isEmpty()) {
+                emitDownloadEvent(id, "error", 0L, -1L, null, "", "invalid_url");
+            }
+            return false;
+        }
         final String safeName = (filename == null || filename.trim().isEmpty())
             ? "download_" + System.currentTimeMillis()
             : filename.replaceAll("[\\\\/:*?\"<>|]", "_");
 
-        ioExecutor.execute(() -> {
+        downloadExecutor.execute(() -> {
+            Uri pendingUri = null;
+            File pendingFile = null;
+            long loaded = 0L;
+            long total = -1L;
+            if (!id.isEmpty()) {
+                emitDownloadEvent(id, "started", 0L, -1L, null, safeName, "");
+            }
             Request.Builder rb = new Request.Builder().url(url);
             if (token != null && !token.isEmpty()) {
                 rb.addHeader("Authorization", "Bearer " + token);
@@ -517,38 +536,138 @@ public class MainActivity extends BridgeActivity {
                 ResponseBody body = response.body();
                 if (body == null) throw new IllegalStateException("empty_body");
                 String contentType = response.header("Content-Type", "application/octet-stream");
+                long cl = body.contentLength();
+                total = cl > 0 ? cl : -1L;
+                long lastEmitMs = 0L;
+                int lastEmitPct = -1;
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentValues values = new ContentValues();
                     values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
                     values.put(MediaStore.Downloads.MIME_TYPE, contentType);
                     values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AgentChat");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
                     Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                     if (uri == null) throw new IllegalStateException("mediastore_insert_failed");
+                    pendingUri = uri;
                     try (InputStream in = body.byteStream();
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new IllegalStateException("open_output_failed");
                         byte[] buf = new byte[16 * 1024];
                         int n;
-                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                            loaded += n;
+                            if (!id.isEmpty()) {
+                                long now = System.currentTimeMillis();
+                                int pct = total > 0 ? (int) Math.min(99L, (loaded * 100L) / total) : -1;
+                                boolean pctJump = pct >= 0 && (lastEmitPct < 0 || pct - lastEmitPct >= 2);
+                                if (now - lastEmitMs >= 150L || pctJump) {
+                                    lastEmitMs = now;
+                                    lastEmitPct = pct;
+                                    emitDownloadEvent(id, "progress", loaded, total, pct >= 0 ? pct : null, safeName, "");
+                                }
+                            }
+                        }
                     }
+                    ContentValues doneValues = new ContentValues();
+                    doneValues.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContentResolver().update(uri, doneValues, null, null);
+                    pendingUri = null;
                 } else {
                     File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "AgentChat");
                     if (!dir.exists()) dir.mkdirs();
                     File outFile = new File(dir, safeName);
+                    pendingFile = outFile;
                     try (InputStream in = body.byteStream();
                          OutputStream out = new FileOutputStream(outFile)) {
                         byte[] buf = new byte[16 * 1024];
                         int n;
-                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                            loaded += n;
+                            if (!id.isEmpty()) {
+                                long now = System.currentTimeMillis();
+                                int pct = total > 0 ? (int) Math.min(99L, (loaded * 100L) / total) : -1;
+                                boolean pctJump = pct >= 0 && (lastEmitPct < 0 || pct - lastEmitPct >= 2);
+                                if (now - lastEmitMs >= 150L || pctJump) {
+                                    lastEmitMs = now;
+                                    lastEmitPct = pct;
+                                    emitDownloadEvent(id, "progress", loaded, total, pct >= 0 ? pct : null, safeName, "");
+                                }
+                            }
+                        }
+                    }
+                    pendingFile = null;
+                }
+                if (!id.isEmpty()) {
+                    emitDownloadEvent(id, "done", loaded, total, total > 0 ? 100 : null, safeName, "");
+                }
+                if (id.isEmpty() || !SessionStore.isAppInForeground) {
+                    runOnUiThread(() -> Toast.makeText(this, "已保存到 下载/AgentChat/" + safeName, Toast.LENGTH_SHORT).show());
+                }
+            } catch (Exception e) {
+                if (pendingUri != null) {
+                    try {
+                        getContentResolver().delete(pendingUri, null, null);
+                    } catch (Exception ignored) {
                     }
                 }
-                runOnUiThread(() -> Toast.makeText(this, "已保存到 下载/AgentChat/" + safeName, Toast.LENGTH_SHORT).show());
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this, "下载失败：" + e.getMessage(), Toast.LENGTH_SHORT).show());
+                if (pendingFile != null && pendingFile.exists()) {
+                    try {
+                        pendingFile.delete();
+                    } catch (Exception ignored) {
+                    }
+                }
+                String errMsg = e.getMessage() != null && !e.getMessage().isEmpty() ? e.getMessage() : e.getClass().getSimpleName();
+                if (!id.isEmpty()) {
+                    emitDownloadEvent(id, "error", loaded, total, null, safeName, errMsg);
+                }
+                if (id.isEmpty() || !SessionStore.isAppInForeground) {
+                    runOnUiThread(() -> Toast.makeText(this, "下载失败：" + errMsg, Toast.LENGTH_SHORT).show());
+                }
             }
         });
         return true;
+    }
+
+    private void emitDownloadEvent(
+        String id,
+        String state,
+        long loaded,
+        long total,
+        Integer percent,
+        String savedName,
+        String error
+    ) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("id", id);
+            obj.put("state", state);
+            obj.put("loaded", loaded);
+            obj.put("total", total);
+            if (percent != null) {
+                obj.put("percent", percent);
+            } else {
+                obj.put("percent", JSONObject.NULL);
+            }
+            obj.put("savedName", savedName != null ? savedName : "");
+            obj.put("error", error != null ? error : "");
+            dispatchJsonEvent("onDownloadEvent", obj);
+        } catch (Exception ignored) {
+            // Best-effort progress callback
+        }
+    }
+
+    private void dispatchJsonEvent(String method, JSONObject payload) {
+        String raw = payload != null ? payload.toString() : "{}";
+        String js = "window._AgentChatNativeDispatch && window._AgentChatNativeDispatch." + method + "(" + raw + ");";
+        runOnUiThread(() -> {
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                webView.evaluateJavascript(js, null);
+            }
+        });
     }
 
     private void dispatchJs(String method, String arg) {
